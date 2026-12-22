@@ -7,7 +7,7 @@ export type TaskStatus =
   | "failed"
   | "needs_human";
 
-export type TaskSource = "sonarqube" | "test_failure" | "typecheck" | "static_hygiene";
+export type TaskSource = "github_issue" | "sonarqube" | "test_failure" | "typecheck" | "static_hygiene";
 
 export type TaskSeverity = "blocker" | "critical" | "major" | "minor";
 
@@ -17,6 +17,8 @@ export interface NightWatchTask {
   readonly severity: TaskSeverity;
   readonly title: string;
   readonly description: string;
+  readonly issueNumber?: number;
+  readonly issueUrl?: string;
   readonly filePath?: string;
   readonly line?: number;
   readonly ruleId?: string;
@@ -26,6 +28,10 @@ export interface NightWatchTask {
   lastError?: string;
   fixSummary?: string;
   filesChanged: string[];
+  branchName?: string;
+  prNumber?: number;
+  prUrl?: string;
+  conflictResolved?: boolean;
   sonarGatePassed?: boolean;
   testsPassed?: boolean;
   createdAt: string;

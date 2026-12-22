@@ -1,0 +1,10 @@
+[2026-12-17T12:24:43.216Z] [INFO] [cycle=0] [orchestrator] Started new NightWatch shift for 6h (target=/Users/rohanranjanprasad/Desktop/night_shift/target-sample, dryRun=false)
+[2026-12-17T12:24:43.221Z] [INFO] [cycle=1] [scanner] Scanning target workspace /Users/rohanranjanprasad/Desktop/night_shift/target-sample
+[2026-12-17T12:24:44.921Z] [INFO] [cycle=1] [scanner] Workspace scan finished {"discoveredTotal":4,"newlyQueued":4,"pendingTotal":4,"sonarNote":"Fetched 0 open SonarQube issue(s)."}
+[2026-12-17T12:24:44.922Z] [INFO] [cycle=1] [orchestrator] task=test-failure:4e94436d Dispatching Omega team workflow with model groq:llama-3.3-70b-versatile
+[2026-12-17T12:24:45.078Z] [INFO] [cycle=1] [reporter] task=test-failure:4e94436d Omega workflow cycle completed {"workflowStatus":"failed"}
+[2026-12-17T12:24:45.085Z] [INFO] [cycle=1] [fixer] task=test-failure:4e94436d Invoking Tirion headless fixer (attempt 1/2)
+[2026-12-17T12:24:47.448Z] [WARN] [cycle=1] [fixer] task=test-failure:4e94436d Tirion fix attempt did not succeed {"error":"Tirion exited with code 1: error: no provider is configured\n  cause: choose primary credentials in this Provider profile's Authentication settings\n  next: store a key with `tirion auth set <provider>`, or select the variable that holds it in the profile's authentication.primary\n"}
+[2026-12-17T12:24:47.487Z] [INFO] [cycle=1] [orchestrator] task=test-failure:4e94436d Cycle 1 finished with status=retry_queued
+[2026-12-17T12:24:47.487Z] [INFO] [cycle=1] [orchestrator] Reached maxCycles=1; wrapping up shift.
+[2026-12-17T12:24:47.821Z] [INFO] [cycle=1] [reporter] Morning Report generated at /Users/rohanranjanprasad/Desktop/night_shift/reports/morning-report-shift-2026-12-17T12-24-43.md (latest: /Users/rohanranjanprasad/Desktop/night_shift/reports/latest-morning-report.md)

@@ -46,7 +46,14 @@ npm run test:coverage
 npm run dev -- shift --target ./target-sample --cycles 2 --interval-sec 1 --dry-run
 ```
 
-### 6. Run the Full 6-Hour Overnight Shift
+### 6. Launch the Control Room Web UI (Optional)
+Open a live dashboard showing shift status, crash recoveries, task queue, streaming `runs/` logs, Morning Report, and SonarQube Quality Gate:
+```bash
+npm run ui
+# Opens on http://127.0.0.1:3333
+```
+
+### 7. Run the Full 6-Hour Overnight Shift
 ```bash
 npm run shift:6h
 ```

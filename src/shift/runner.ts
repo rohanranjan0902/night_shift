@@ -2,12 +2,16 @@ import { createNightWatchTeam } from "../agents/nightwatch-team.js";
 import type { NightWatchConfig } from "../config.js";
 import { ShiftLogger } from "../logging/shift-logger.js";
 import { buildMorningReportData, writeMorningReport } from "../reporting/morning-report.js";
+import { deliverMorningReport, type NotificationReceipt } from "../reporting/notifiers.js";
 import { CheckpointManager } from "../state/checkpoint.js";
+import { ensureTargetRepoReady } from "../tools/git-branch-workflow.js";
+import { isGithubConfigured } from "../tools/github-client.js";
 import { fetchSonarQualityGate } from "../tools/sonarqube-client.js";
 
 export interface ShiftRunOptions {
   readonly runId?: string;
   readonly forceFresh?: boolean;
+  readonly notify?: boolean;
 }
 
 export interface ShiftRunSummary {
@@ -18,6 +22,7 @@ export interface ShiftRunSummary {
   readonly logPath: string;
   readonly completedCount: number;
   readonly failedCount: number;
+  readonly notifications: readonly NotificationReceipt[];
 }
 
 /**
@@ -46,6 +51,19 @@ export async function runNightShift(
       ? `Recovered interrupted shift (recovery #${initialState.recoveryCount}, preserved ${manager.countByStatus("completed")} completed task(s))`
       : `Started new NightWatch shift for ${config.durationHours}h (target=${config.targetDir}, dryRun=${config.dryRun})`,
   });
+
+  if (isGithubConfigured(config)) {
+    const repoReady = await ensureTargetRepoReady(config);
+    logger.log({
+      cycle: initialState.cyclesCompleted,
+      agent: "orchestrator",
+      level: repoReady.ready ? "info" : "error",
+      event: repoReady.detail,
+    });
+    if (!repoReady.ready) {
+      throw new Error(repoReady.detail);
+    }
+  }
 
   const runtime = createNightWatchTeam(config, manager, logger);
   const startedMs = Date.parse(initialState.startedAt);
@@ -134,6 +152,20 @@ export async function runNightShift(
     event: `Morning Report generated at ${reportPath} (latest: ${latestPath})`,
   });
 
+  const notifications =
+    options.notify === false ? [] : await deliverMorningReport(config, reportData);
+
+  for (const receipt of notifications) {
+    if (receipt.status !== "skipped") {
+      logger.log({
+        cycle: finalState.cyclesCompleted,
+        agent: "reporter",
+        level: receipt.status === "sent" ? "info" : "warn",
+        event: `Notification [${receipt.channel}] ${receipt.status}: ${receipt.detail}`,
+      });
+    }
+  }
+
   return {
     runId: finalState.runId,
     recovered,
@@ -142,6 +174,7 @@ export async function runNightShift(
     logPath: logger.logPath,
     completedCount: manager.countByStatus("completed"),
     failedCount: manager.countByStatus("failed") + manager.countByStatus("needs_human"),
+    notifications,
   };
 }
 
