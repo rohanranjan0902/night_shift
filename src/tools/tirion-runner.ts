@@ -34,6 +34,10 @@ export async function pingTirionHeadless(
   if (config.tirionBaseModel) {
     extraEnv.TIRION_BUILD_BASE_MODEL = config.tirionBaseModel;
   }
+  if (config.tirionProviderProfile === "google" && process.env.GEMINI_API_KEY) {
+    extraEnv.GOOGLE_API_KEY ??= process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY;
+    extraEnv.TIRION_GOOGLE_KEY ??= process.env.TIRION_GOOGLE_KEY ?? process.env.GEMINI_API_KEY;
+  }
 
   const res = await runCommand(
     config.tirionBin,
@@ -119,6 +123,10 @@ export async function invokeTirionCustomPrompt(
   }
   if (config.tirionBaseModel) {
     extraEnv.TIRION_BUILD_BASE_MODEL = config.tirionBaseModel;
+  }
+  if (config.tirionProviderProfile === "google" && process.env.GEMINI_API_KEY) {
+    extraEnv.GOOGLE_API_KEY ??= process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY;
+    extraEnv.TIRION_GOOGLE_KEY ??= process.env.TIRION_GOOGLE_KEY ?? process.env.GEMINI_API_KEY;
   }
 
   const res = await runCommand(

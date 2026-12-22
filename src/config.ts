@@ -78,7 +78,8 @@ export function loadConfig(overrides: CliOverrides = {}): NightWatchConfig {
   const defaultTirion = homeDir ? path.join(homeDir, ".local", "bin", "tirion") : "tirion";
 
   const modelSpec = overrides.modelSpec ?? process.env.OMEGA_MODEL ?? "echo";
-  const [inferredProfile, ...inferredModelParts] = modelSpec.includes(":") ? modelSpec.split(":") : [];
+  const [rawProfile, ...inferredModelParts] = modelSpec.includes(":") ? modelSpec.split(":") : [];
+  const inferredProfile = rawProfile === "gemini" ? "google" : rawProfile;
   const inferredModel = inferredModelParts.join(":");
 
   const githubRepo = overrides.githubRepo ?? (process.env.GITHUB_REPO || undefined);
