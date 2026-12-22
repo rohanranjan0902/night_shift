@@ -21,21 +21,76 @@ export async function checkTirionAvailable(tirionBin: string): Promise<{ availab
 }
 
 /**
+ * Sends a lightweight read-only prompt to Tirion to verify provider auth and model routing.
+ */
+export async function pingTirionHeadless(
+  config: Pick<NightWatchConfig, "tirionBin" | "tirionProviderProfile" | "tirionBaseModel">,
+  timeoutSec = 90,
+): Promise<TirionExecutionResult> {
+  const extraEnv: Record<string, string> = {};
+  if (config.tirionProviderProfile) {
+    extraEnv.TIRION_BUILD_PROVIDER_PROFILE = config.tirionProviderProfile;
+  }
+  if (config.tirionBaseModel) {
+    extraEnv.TIRION_BUILD_BASE_MODEL = config.tirionBaseModel;
+  }
+
+  const res = await runCommand(
+    config.tirionBin,
+    [
+      "--prompt",
+      "Reply with exactly: OK",
+      "--mode",
+      "ask",
+      "--ephemeral",
+      "--timeout",
+      String(timeoutSec),
+    ],
+    process.cwd(),
+    (timeoutSec + 10) * 1000,
+    extraEnv,
+  );
+
+  return {
+    ok: res.exitCode === 0,
+    exitCode: res.exitCode,
+    output: truncateOutput(res.stdout, 300),
+    error: res.exitCode === 0 ? undefined : truncateOutput(res.stderr || res.combined, 400),
+  };
+}
+
+/**
  * Invokes Sonar's Tirion coding agent in non-interactive headless mode (`--prompt`)
  * with `--prompt-permission-mode fail-on-ask` so overnight runs never block on human input.
  */
 export async function invokeTirionHeadless(
-  config: Pick<NightWatchConfig, "tirionBin" | "tirionAccess" | "tirionTimeoutSec" | "dryRun">,
+  config: Pick<
+    NightWatchConfig,
+    "tirionBin" | "tirionAccess" | "tirionTimeoutSec" | "dryRun" | "tirionProviderProfile" | "tirionBaseModel"
+  >,
   targetDir: string,
   task: NightWatchTask,
 ): Promise<TirionExecutionResult> {
-  const prompt = buildTirionFixPrompt(task);
+  return invokeTirionCustomPrompt(config, targetDir, buildTirionFixPrompt(task), task.id);
+}
 
+/**
+ * Runs Tirion headlessly with an arbitrary prompt (e.g., fix task or merge conflict resolution).
+ */
+export async function invokeTirionCustomPrompt(
+  config: Pick<
+    NightWatchConfig,
+    "tirionBin" | "tirionAccess" | "tirionTimeoutSec" | "dryRun" | "tirionProviderProfile" | "tirionBaseModel"
+  >,
+  targetDir: string,
+  prompt: string,
+  label = "custom-prompt",
+): Promise<TirionExecutionResult> {
   if (config.dryRun) {
     return {
       ok: true,
       exitCode: 0,
-      output: `[DRY-RUN] Would invoke Tirion in ${targetDir} for task "${task.title}" (${task.id}).`,
+      output: `[DRY-RUN] Would invoke Tirion in ${targetDir} (${label}).`,
     };
   }
 
@@ -58,11 +113,20 @@ export async function invokeTirionHeadless(
     outFile,
   ];
 
+  const extraEnv: Record<string, string> = {};
+  if (config.tirionProviderProfile) {
+    extraEnv.TIRION_BUILD_PROVIDER_PROFILE = config.tirionProviderProfile;
+  }
+  if (config.tirionBaseModel) {
+    extraEnv.TIRION_BUILD_BASE_MODEL = config.tirionBaseModel;
+  }
+
   const res = await runCommand(
     config.tirionBin,
     args,
     targetDir,
     (config.tirionTimeoutSec + 15) * 1000,
+    extraEnv,
   );
 
   let finalMessage = res.combined;

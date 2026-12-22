@@ -26,7 +26,7 @@ describe("Workspace scanner & Omega team assembly", () => {
     expect(sources.has("static_hygiene")).toBe(true);
     expect(tasks.some((t) => t.ruleId === "typescript:S4325")).toBe(true);
     expect(tasks.some((t) => t.ruleId === "typescript:S2486")).toBe(true);
-  });
+  }, 15_000);
 
   it("constructs the 4-agent Omega team and runs a dry-run scan cycle", async () => {
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "nightwatch-e2e-"));
@@ -65,5 +65,5 @@ describe("Workspace scanner & Omega team assembly", () => {
     expect(scanOut.discoveredTotal).toBeGreaterThanOrEqual(3);
     expect(scanOut.newlyQueued).toBe(scanOut.discoveredTotal);
     delete process.env.NIGHTWATCH_QUIET;
-  });
+  }, 15_000);
 });

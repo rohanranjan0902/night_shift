@@ -18,13 +18,14 @@ export async function runCommand(
   args: readonly string[],
   cwd: string,
   timeoutMs = 120_000,
+  extraEnv?: Readonly<Record<string, string>>,
 ): Promise<CommandResult> {
   try {
     const { stdout, stderr } = await execFileAsync(cmd, [...args], {
       cwd,
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
-      env: { ...process.env, CI: "true", FORCE_COLOR: "0" },
+      env: { ...process.env, CI: "true", FORCE_COLOR: "0", ...extraEnv },
     });
     const combined = [stdout, stderr].filter(Boolean).join("\n").trim();
     return { exitCode: 0, stdout, stderr, combined };
@@ -57,14 +58,13 @@ export async function getChangedFiles(targetDir: string): Promise<string[]> {
   if (gitCheck.exitCode !== 0) {
     return [];
   }
-  const status = await runCommand("git", ["status", "--porcelain"], targetDir, 10_000);
+  const status = await runCommand("git", ["status", "--porcelain", "--", "."], targetDir, 10_000);
   if (status.exitCode !== 0) {
     return [];
   }
   return status.stdout
     .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
+    .filter((line) => line.length >= 4)
     .map((line) => line.slice(3).trim());
 }
 
@@ -89,7 +89,7 @@ export async function scanWorkspaceIssues(targetDir: string, maxAttempts: number
   const testResult = await runTargetTests(targetDir);
   if (testResult.exitCode !== 0) {
     discovered.push({
-      id: `test-failure:${hashShort(testResult.combined.slice(0, 400))}`,
+      id: `test-failure:${hashShort(normalizeFailureText(testResult.combined).slice(0, 400))}`,
       source: "test_failure",
       severity: "critical",
       title: "Fix failing unit test suite",
@@ -101,7 +101,7 @@ export async function scanWorkspaceIssues(targetDir: string, maxAttempts: number
   const tscResult = await runTargetTypecheck(targetDir);
   if (tscResult.exitCode !== 0) {
     discovered.push({
-      id: `typecheck:${hashShort(tscResult.combined.slice(0, 400))}`,
+      id: `typecheck:${hashShort(normalizeFailureText(tscResult.combined).slice(0, 400))}`,
       source: "typecheck",
       severity: "critical",
       title: "Resolve TypeScript compiler errors",
@@ -196,6 +196,14 @@ export function truncateOutput(text: string, maxChars: number): string {
     return text;
   }
   return `${text.slice(0, maxChars)}\n...[truncated ${text.length - maxChars} chars]`;
+}
+
+function normalizeFailureText(input: string): string {
+  return input
+    .replace(/\(\s*\d+(?:\.\d+)?\s*m?s\s*\)/gi, "(<time>)")
+    .replace(/duration_ms\s+\d+(?:\.\d+)?/gi, "duration_ms <time>")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function hashShort(input: string): string {

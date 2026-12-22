@@ -7,6 +7,35 @@ export function isSonarConfigured(config: Pick<NightWatchConfig, "sonarToken" | 
 }
 
 /**
+ * Validates that SONAR_TOKEN is accepted by SonarQube Cloud / Server.
+ */
+export async function validateSonarToken(
+  config: Pick<NightWatchConfig, "sonarHostUrl" | "sonarToken">,
+): Promise<{ valid: boolean; detail: string }> {
+  if (!config.sonarToken) {
+    return { valid: false, detail: "SONAR_TOKEN is missing." };
+  }
+  try {
+    const url = new URL("/api/authentication/validate", config.sonarHostUrl);
+    const response = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${config.sonarToken}`,
+        Accept: "application/json",
+      },
+    });
+    if (!response.ok) {
+      return { valid: false, detail: `HTTP ${response.status} ${response.statusText}` };
+    }
+    const data = (await response.json()) as { valid?: boolean };
+    return data.valid
+      ? { valid: true, detail: "Token accepted by SonarQube." }
+      : { valid: false, detail: "SonarQube returned valid=false (invalid or expired token)." };
+  } catch (err: unknown) {
+    return { valid: false, detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
  * Triggers a SonarQube analysis via @sonar/scan against the configured SonarQube Cloud/Server project.
  */
 export async function runSonarScanner(
