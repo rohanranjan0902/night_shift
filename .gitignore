@@ -4,7 +4,7 @@ coverage/
 workspaces/
 .env
 .env.local
-state/
+/state/
 reports/*.md
 !reports/.gitkeep
 runs/*.corrupt-*
