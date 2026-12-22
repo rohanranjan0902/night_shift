@@ -22,8 +22,7 @@ export function parseGithubRepo(input: string): GithubRepoRef {
     .trim()
     .replace(/^https?:\/\/github\.com\//i, "")
     .replace(/^git@github\.com:/i, "")
-    .replace(/\.git$/i, "")
-    .replace(/^\/+|\/+$/g, "");
+    .replace(/\.git$/i, "");
 
   const parts = cleaned.split("/").filter(Boolean);
   if (parts.length !== 2) {

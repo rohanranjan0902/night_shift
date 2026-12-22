@@ -37,12 +37,23 @@ export function branchNameForTask(task: Pick<NightWatchTask, "id" | "issueNumber
   if (task.issueNumber) {
     return `nightwatch/issue-${task.issueNumber}`;
   }
-  const slug = task.id
+  const rawSlug = task.id
     .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
+    .replace(/[^a-z0-9._-]+/g, "-");
+  const slug = trimEdgeHyphens(rawSlug).slice(0, 48);
   return `nightwatch/${slug || "task"}`;
+}
+
+function trimEdgeHyphens(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value[start] === "-") {
+    start += 1;
+  }
+  while (end > start && value[end - 1] === "-") {
+    end -= 1;
+  }
+  return value.slice(start, end);
 }
 
 function buildGithubGitArgs(githubToken: string | undefined, args: readonly string[]): string[] {

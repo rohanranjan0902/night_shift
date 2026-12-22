@@ -279,7 +279,7 @@ async function main(): Promise<void> {
       console.log("Press Ctrl+C to stop.");
       await new Promise<void>((resolve) => {
         const stop = () => {
-          started.close().finally(resolve);
+          void started.close().catch(() => undefined).finally(resolve);
         };
         process.once("SIGINT", stop);
         process.once("SIGTERM", stop);

@@ -1,6 +1,7 @@
 node_modules/
 dist/
 coverage/
+.scannerwork/
 workspaces/
 .env
 .env.local
