@@ -88,8 +88,16 @@ export function loadConfig(overrides: CliOverrides = {}): NightWatchConfig {
     ? path.join(cwd, "workspaces", githubRepo.replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, "").replaceAll("/", "__"))
     : path.join(cwd, "target-sample");
 
+  const envTargetDir = process.env.NIGHTWATCH_TARGET_DIR?.trim();
+  const isDefaultSampleTarget = !envTargetDir || envTargetDir === "./target-sample" || envTargetDir === "target-sample";
+  const resolvedTargetDir =
+    overrides.targetDir ??
+    (overrides.githubRepo ? defaultTargetDir : undefined) ??
+    (githubRepo && isDefaultSampleTarget ? defaultTargetDir : envTargetDir) ??
+    defaultTargetDir;
+
   const raw = {
-    targetDir: path.resolve(overrides.targetDir ?? process.env.NIGHTWATCH_TARGET_DIR ?? defaultTargetDir),
+    targetDir: path.resolve(resolvedTargetDir),
     stateDir: path.resolve(process.env.NIGHTWATCH_STATE_DIR ?? path.join(cwd, "state")),
     runsDir: path.resolve(process.env.NIGHTWATCH_RUNS_DIR ?? path.join(cwd, "runs")),
     reportsDir: path.resolve(process.env.NIGHTWATCH_REPORTS_DIR ?? path.join(cwd, "reports")),

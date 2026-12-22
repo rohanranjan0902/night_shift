@@ -48,9 +48,77 @@ export async function runTargetTests(targetDir: string): Promise<CommandResult> 
   return runCommand(npmCmd, ["test"], targetDir, 120_000);
 }
 
+/**
+ * Runs a single test file inside targetDir using node --test, vitest, or npm test.
+ */
+export async function runTargetTestFile(targetDir: string, relTestPath: string): Promise<CommandResult> {
+  const pkgPath = path.join(targetDir, "package.json");
+  let testScript = "";
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { scripts?: { test?: string } };
+      testScript = pkg.scripts?.test ?? "";
+    } catch {
+      testScript = "";
+    }
+  }
+
+  if (testScript.includes("vitest")) {
+    const npxCmd = process.platform === "win32" ? "npx.cmd" : "npx";
+    return runCommand(npxCmd, ["vitest", "run", relTestPath], targetDir, 120_000);
+  }
+  if (testScript.includes("node --test") || relTestPath.endsWith(".mjs") || relTestPath.endsWith(".ts")) {
+    return runCommand(process.execPath, ["--test", relTestPath], targetDir, 120_000);
+  }
+  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+  return runCommand(npmCmd, ["test", "--", relTestPath], targetDir, 120_000);
+}
+
 export async function runTargetTypecheck(targetDir: string): Promise<CommandResult> {
+  const absTargetDir = path.resolve(targetDir);
+  const tsconfigPath = path.join(absTargetDir, "tsconfig.json");
+  if (!fs.existsSync(tsconfigPath)) {
+    return { exitCode: 0, stdout: "", stderr: "", combined: "" };
+  }
+  const localTsc = path.join(absTargetDir, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+  if (fs.existsSync(localTsc)) {
+    return runCommand(localTsc, ["--noEmit"], absTargetDir, 90_000);
+  }
+  const hostTsc = path.resolve(process.cwd(), "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+  if (fs.existsSync(hostTsc)) {
+    return runCommand(hostTsc, ["-p", tsconfigPath, "--noEmit"], absTargetDir, 90_000);
+  }
   const npxCmd = process.platform === "win32" ? "npx.cmd" : "npx";
-  return runCommand(npxCmd, ["tsc", "--noEmit"], targetDir, 90_000);
+  return runCommand(npxCmd, ["tsc", "--noEmit"], absTargetDir, 90_000);
+}
+
+/**
+ * Finds the matching test file (if any) for a source file or task so unrelated failing tests don't block an isolated PR.
+ */
+export function findMatchingTestFile(
+  targetDir: string,
+  candidates: readonly (string | undefined)[],
+): string | undefined {
+  const testsDir = path.join(targetDir, "tests");
+  if (!fs.existsSync(testsDir)) {
+    return undefined;
+  }
+  const allTests = walkTestFiles(testsDir).map((full) => path.relative(targetDir, full));
+
+  for (const candidate of candidates) {
+    if (!candidate) {
+      continue;
+    }
+    if (allTests.includes(candidate)) {
+      return candidate;
+    }
+    const baseName = path.basename(candidate).replace(/\.(ts|tsx|js|mjs|cjs)$/, "");
+    const matched = allTests.find((t) => path.basename(t).startsWith(`${baseName}.test.`));
+    if (matched) {
+      return matched;
+    }
+  }
+  return undefined;
 }
 
 export async function getChangedFiles(targetDir: string): Promise<string[]> {
@@ -86,16 +154,38 @@ type DiscoveredTask = Omit<NightWatchTask, "status" | "attempts" | "filesChanged
 export async function scanWorkspaceIssues(targetDir: string, maxAttempts: number): Promise<DiscoveredTask[]> {
   const discovered: DiscoveredTask[] = [];
 
-  const testResult = await runTargetTests(targetDir);
-  if (testResult.exitCode !== 0) {
-    discovered.push({
-      id: `test-failure:${hashShort(normalizeFailureText(testResult.combined).slice(0, 400))}`,
-      source: "test_failure",
-      severity: "critical",
-      title: "Fix failing unit test suite",
-      description: `Target test suite failed with exit code ${testResult.exitCode}.\n${truncateOutput(testResult.combined, 1200)}`,
-      maxAttempts,
-    });
+  const testsDir = path.join(targetDir, "tests");
+  const testFiles = fs.existsSync(testsDir) ? walkTestFiles(testsDir) : [];
+
+  if (testFiles.length > 1) {
+    for (const fullTestPath of testFiles) {
+      const relTestPath = path.relative(targetDir, fullTestPath);
+      const fileResult = await runTargetTestFile(targetDir, relTestPath);
+      if (fileResult.exitCode !== 0) {
+        discovered.push({
+          id: `test-failure:${relTestPath}`,
+          source: "test_failure",
+          severity: "critical",
+          title: `Fix failing test in ${relTestPath}`,
+          description: `Test file ${relTestPath} failed with exit code ${fileResult.exitCode}.\n${truncateOutput(fileResult.combined, 1200)}`,
+          filePath: relTestPath,
+          maxAttempts,
+        });
+      }
+    }
+  } else {
+    const testResult = await runTargetTests(targetDir);
+    if (testResult.exitCode !== 0) {
+      discovered.push({
+        id: `test-failure:${hashShort(normalizeFailureText(testResult.combined).slice(0, 400))}`,
+        source: "test_failure",
+        severity: "critical",
+        title: "Fix failing unit test suite",
+        description: `Target test suite failed with exit code ${testResult.exitCode}.\n${truncateOutput(testResult.combined, 1200)}`,
+        filePath: testFiles[0] ? path.relative(targetDir, testFiles[0]) : undefined,
+        maxAttempts,
+      });
+    }
   }
 
   const tscResult = await runTargetTypecheck(targetDir);
@@ -174,6 +264,21 @@ function scanStaticHygiene(targetDir: string, maxAttempts: number): DiscoveredTa
   }
 
   return tasks;
+}
+
+function walkTestFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name !== "node_modules" && entry.name !== "dist") {
+        results.push(...walkTestFiles(full));
+      }
+    } else if (entry.isFile() && /\.test\.(ts|mts|js|mjs)$/.test(entry.name)) {
+      results.push(full);
+    }
+  }
+  return results.sort();
 }
 
 function walkTypeScriptFiles(dir: string): string[] {

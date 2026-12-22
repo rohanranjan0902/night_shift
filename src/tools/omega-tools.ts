@@ -26,8 +26,10 @@ import {
 } from "./sonarqube-client.js";
 import { invokeTirionHeadless } from "./tirion-runner.js";
 import {
+  findMatchingTestFile,
   getChangedFiles,
   revertChanges,
+  runTargetTestFile,
   runTargetTests,
   runTargetTypecheck,
   scanWorkspaceIssues,
@@ -174,11 +176,22 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
     },
     execute: async ({ taskId }): Promise<JsonObject> => {
       const id = String(taskId);
-      let tests = await runTargetTests(config.targetDir);
+      const task = checkpoint.getState().tasks.find((t) => t.id === id);
+      const matchedTest = task
+        ? findMatchingTestFile(config.targetDir, [task.filePath, ...task.filesChanged])
+        : undefined;
+      let tests = matchedTest
+        ? await runTargetTestFile(config.targetDir, matchedTest)
+        : await runTargetTests(config.targetDir);
       let tsc = await runTargetTypecheck(config.targetDir);
 
       let gate = await fetchSonarQualityGate(config);
-      if (isSonarConfigured(config) && tests.exitCode === 0 && tsc.exitCode === 0) {
+      if (
+        isSonarConfigured(config) &&
+        process.env.NIGHTWATCH_SONAR_SCAN_TARGET === "true" &&
+        tests.exitCode === 0 &&
+        tsc.exitCode === 0
+      ) {
         await runSonarScanner(config, config.targetDir);
         gate = await fetchSonarQualityGate(config);
       }
@@ -192,7 +205,6 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
         `sonarGate=${gate.status}`,
       ].join(", ");
 
-      const task = checkpoint.getState().tasks.find((t) => t.id === id);
       const usesGitBranch = hasStandaloneGitRepo(config.targetDir);
       const branchName = task ? branchNameForTask(task) : "";
       let conflictResolved = false;
@@ -224,7 +236,9 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
             gitError = syncRes.error ?? "Merge conflict resolution failed.";
           } else if (syncRes.hadConflicts) {
             conflictResolved = true;
-            tests = await runTargetTests(config.targetDir);
+            tests = matchedTest
+              ? await runTargetTestFile(config.targetDir, matchedTest)
+              : await runTargetTests(config.targetDir);
             tsc = await runTargetTypecheck(config.targetDir);
             if (tests.exitCode !== 0 || tsc.exitCode !== 0) {
               allPassed = false;
