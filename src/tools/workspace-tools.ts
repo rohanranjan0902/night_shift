@@ -109,10 +109,11 @@ export function findMatchingTestFile(
     if (!candidate) {
       continue;
     }
-    if (allTests.includes(candidate)) {
-      return candidate;
+    const normalized = candidate.replace(/^\.\//, "");
+    if (allTests.includes(normalized)) {
+      return normalized;
     }
-    const baseName = path.basename(candidate).replace(/\.(ts|tsx|js|mjs|cjs)$/, "");
+    const baseName = path.basename(normalized).replace(/\.(test|spec)?\.(ts|tsx|js|mjs|cjs)$/i, "").replace(/\.(ts|tsx|js|mjs|cjs)$/i, "");
     const matched = allTests.find((t) => path.basename(t).startsWith(`${baseName}.test.`));
     if (matched) {
       return matched;
@@ -121,19 +122,33 @@ export function findMatchingTestFile(
   return undefined;
 }
 
-export async function getChangedFiles(targetDir: string): Promise<string[]> {
+export async function getChangedFiles(targetDir: string, baseBranch?: string): Promise<string[]> {
   const gitCheck = await runCommand("git", ["rev-parse", "--is-inside-work-tree"], targetDir, 10_000);
   if (gitCheck.exitCode !== 0) {
     return [];
   }
+  const changed = new Set<string>();
   const status = await runCommand("git", ["status", "--porcelain", "--", "."], targetDir, 10_000);
-  if (status.exitCode !== 0) {
-    return [];
+  if (status.exitCode === 0) {
+    for (const line of status.stdout.split(/\r?\n/)) {
+      if (line.length >= 4) {
+        changed.add(line.slice(3).trim());
+      }
+    }
   }
-  return status.stdout
-    .split(/\r?\n/)
-    .filter((line) => line.length >= 4)
-    .map((line) => line.slice(3).trim());
+  if (baseBranch) {
+    const branchRes = await runCommand("git", ["branch", "--show-current"], targetDir, 10_000);
+    const currentBranch = branchRes.stdout.trim();
+    if (currentBranch && currentBranch !== baseBranch) {
+      const diffRes = await runCommand("git", ["diff", "--name-only", `${baseBranch}..HEAD`], targetDir, 10_000);
+      if (diffRes.exitCode === 0) {
+        for (const line of diffRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+          changed.add(line);
+        }
+      }
+    }
+  }
+  return [...changed];
 }
 
 export async function revertChanges(targetDir: string, files?: readonly string[]): Promise<boolean> {

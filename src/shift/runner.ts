@@ -1,12 +1,15 @@
+import fs from "node:fs";
+import path from "node:path";
 import { createNightWatchTeam } from "../agents/nightwatch-team.js";
 import type { NightWatchConfig } from "../config.js";
-import { ShiftLogger } from "../logging/shift-logger.js";
+import { readCumulativeRunLogs, ShiftLogger } from "../logging/shift-logger.js";
 import { buildMorningReportData, writeMorningReport } from "../reporting/morning-report.js";
 import { deliverMorningReport, type NotificationReceipt } from "../reporting/notifiers.js";
 import { CheckpointManager } from "../state/checkpoint.js";
 import { ensureTargetRepoReady } from "../tools/git-branch-workflow.js";
 import { isGithubConfigured } from "../tools/github-client.js";
-import { fetchSonarQualityGate } from "../tools/sonarqube-client.js";
+import { fetchSonarQualityGate, isSonarConfigured } from "../tools/sonarqube-client.js";
+import type { ShiftCheckpointState, SonarGateStatus } from "../types.js";
 
 export interface ShiftRunOptions {
   readonly runId?: string;
@@ -41,6 +44,8 @@ export async function runNightShift(
   });
 
   const initialState = manager.getState();
+  const pidPath = path.join(config.stateDir, "shift.pid");
+  fs.writeFileSync(pidPath, String(process.pid), "utf8");
   const logger = new ShiftLogger(config.runsDir, initialState.runId);
 
   logger.log({
@@ -66,6 +71,16 @@ export async function runNightShift(
   }
 
   const runtime = createNightWatchTeam(config, manager, logger);
+  const defaultGate: SonarGateStatus = {
+    configured: isSonarConfigured(config),
+    status: isSonarConfigured(config) ? "NONE" : "UNCONFIGURED",
+    details: isSonarConfigured(config)
+      ? "Live shift in progress — SonarQube Quality Gate updates during verification and wrap-up."
+      : "SonarQube not configured.",
+    conditions: [],
+  };
+  syncLiveMorningReport(config, manager.getState(), defaultGate);
+
   const startedMs = Date.parse(initialState.startedAt);
   const deadlineMs = startedMs + config.durationHours * 3_600_000;
 
@@ -115,6 +130,7 @@ export async function runNightShift(
         taskId: cycleOutcome.processedTaskId,
         event: `Cycle ${currentCycle} finished with status=${cycleOutcome.status}`,
       });
+      syncLiveMorningReport(config, manager.getState(), defaultGate);
 
       const remainingMs = deadlineMs - Date.now();
       const hasMoreCycles = config.maxCycles === undefined || currentCycle < config.maxCycles;
@@ -138,11 +154,13 @@ export async function runNightShift(
   } finally {
     process.off("SIGINT", handleSignal);
     process.off("SIGTERM", handleSignal);
+    fs.rmSync(pidPath, { force: true });
   }
 
   const gate = await fetchSonarQualityGate(config);
   const finalState = manager.getState();
-  const reportData = buildMorningReportData(finalState, gate);
+  const cumulativeLogs = readCumulativeRunLogs(config.runsDir, finalState.runId);
+  const reportData = buildMorningReportData(finalState, gate, cumulativeLogs);
   const { reportPath, latestPath } = writeMorningReport(config.reportsDir, reportData);
 
   logger.log({
@@ -186,4 +204,14 @@ async function sleep(ms: number, shouldAbort: () => boolean): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, chunk));
     elapsed += chunk;
   }
+}
+
+function syncLiveMorningReport(
+  config: Pick<NightWatchConfig, "runsDir" | "reportsDir">,
+  state: Readonly<ShiftCheckpointState>,
+  gate: SonarGateStatus,
+): void {
+  const cumulativeLogs = readCumulativeRunLogs(config.runsDir, state.runId);
+  const data = buildMorningReportData(state, gate, cumulativeLogs);
+  writeMorningReport(config.reportsDir, data);
 }

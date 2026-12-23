@@ -579,6 +579,7 @@ export function renderDashboardHtml(): string {
                 <div class="action-row">
                   <input id="repo-input" class="repo-input" type="text" placeholder="e.g. yourname/your-project" />
                   <button id="start-shift-btn" class="btn-primary">Start 6-Hour Shift</button>
+                  <button id="resume-shift-btn" class="btn-secondary" style="display:none;">Resume Interrupted Shift</button>
                   <button id="stop-shift-btn" class="btn-secondary" style="display:none;">Stop Shift</button>
                 </div>
                 <div class="action-feedback" id="shift-feedback"></div>
@@ -626,8 +627,11 @@ export function renderDashboardHtml(): string {
             <!-- MORNING SUMMARY -->
             <div id="view-summary" style="display:none;gap:18px;">
               <div class="section-head">
-                <span class="section-label">Your Morning Handover</span>
-                <button id="send-report-btn" class="btn-primary">Send to Email, Telegram &amp; Discord</button>
+                <div>
+                  <span class="section-label">Your Morning Handover (Live Cumulative Summary &amp; Logs)</span>
+                  <div style="font-size:12px;color:var(--stone);margin-top:4px;">Continuously accumulates all updates &amp; logs from shift start—never clears when you send.</div>
+                </div>
+                <button id="send-report-btn" class="btn-primary">Send Cumulative Summary &amp; Logs</button>
               </div>
               <div class="action-feedback" id="notify-feedback"></div>
               <div class="report-box" id="summary-box">No Morning Summary generated yet. Start a shift to create one.</div>
@@ -666,32 +670,39 @@ export function renderDashboardHtml(): string {
       });
     });
 
-    document.getElementById("start-shift-btn").addEventListener("click", async () => {
+    async function launchShift(resume) {
       const btn = document.getElementById("start-shift-btn");
+      const resumeBtn = document.getElementById("resume-shift-btn");
       const feedback = document.getElementById("shift-feedback");
       const repo = document.getElementById("repo-input").value.trim();
 
       btn.disabled = true;
-      feedback.textContent = "Starting your 6-hour overnight shift...";
+      resumeBtn.disabled = true;
+      feedback.textContent = resume ? "Resuming interrupted shift..." : "Starting your 6-hour overnight shift...";
       try {
         const res = await fetch("/api/shift/start", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ githubRepo: repo }),
+          body: JSON.stringify({ githubRepo: repo, resume }),
         });
         const data = await res.json();
         if (!res.ok) {
           feedback.textContent = data.error || "Could not start shift.";
           btn.disabled = false;
+          resumeBtn.disabled = false;
           return;
         }
-        feedback.textContent = "6-hour shift started for " + data.target + ". You can leave this running safely.";
+        feedback.textContent = (resume ? "Resumed" : "Started") + " 6-hour shift for " + data.target + ". You can leave this running safely.";
         fetchSnapshot();
       } catch (err) {
         feedback.textContent = "Error starting shift: " + err.message;
         btn.disabled = false;
+        resumeBtn.disabled = false;
       }
-    });
+    }
+
+    document.getElementById("start-shift-btn").addEventListener("click", () => launchShift(false));
+    document.getElementById("resume-shift-btn").addEventListener("click", () => launchShift(true));
 
     document.getElementById("stop-shift-btn").addEventListener("click", async () => {
       const feedback = document.getElementById("shift-feedback");
@@ -708,7 +719,7 @@ export function renderDashboardHtml(): string {
 
     document.getElementById("send-report-btn").addEventListener("click", async () => {
       const feedback = document.getElementById("notify-feedback");
-      feedback.textContent = "Sending Morning Summary to your configured channels...";
+      feedback.textContent = "Sending full cumulative summary & logs from shift start...";
       try {
         const res = await fetch("/api/notify", { method: "POST" });
         const data = await res.json();
@@ -719,9 +730,10 @@ export function renderDashboardHtml(): string {
         const sent = (data.receipts || [])
           .filter((r) => r.status !== "skipped")
           .map((r) => r.channel.toUpperCase() + ": " + r.status.toUpperCase());
+        const linesCount = typeof data.logLineCount === "number" ? " (" + data.logLineCount + " cumulative log lines included)" : "";
         feedback.textContent = sent.length > 0
-          ? "Delivery status — " + sent.join("  ·  ")
-          : "No channels configured yet. Add Email, Telegram, or Discord details to .env first.";
+          ? "Sent" + linesCount + " — " + sent.join("  ·  ")
+          : "No channels configured yet. Add SLACK_WEBHOOK_URL, DISCORD_WEBHOOK_URL, Telegram, or Email to .env first.";
       } catch (err) {
         feedback.textContent = "Send failed: " + err.message;
       }
@@ -732,8 +744,14 @@ export function renderDashboardHtml(): string {
         return '<div class="empty">' + esc(emptyText) + '</div>';
       }
       return tasks.map((t) => {
+        const prLabel = t.statusKey === "attention"
+          ? "Review PR #" + esc(t.prNumber || "") + " ↗"
+          : "Open PR #" + esc(t.prNumber || "") + " ↗";
         const prButton = t.prUrl
-          ? '<a class="pr-link" href="' + esc(t.prUrl) + '" target="_blank" rel="noopener noreferrer">Review PR #' + esc(t.prNumber || "") + ' ↗</a>'
+          ? '<a class="pr-link" href="' + esc(t.prUrl) + '" target="_blank" rel="noopener noreferrer">' + prLabel + '</a>'
+          : "";
+        const prInline = t.prUrl
+          ? '<div style="margin-top:6px;font-size:12px;"><a href="' + esc(t.prUrl) + '" target="_blank" rel="noopener noreferrer" style="color:var(--ember);text-decoration:underline;word-break:break-all;">PR #' + esc(t.prNumber || "") + ': ' + esc(t.prUrl) + ' ↗</a></div>'
           : "";
         const conflictTag = t.conflictResolved ? '<span class="tag completed">Conflict Resolved</span>' : "";
         return '<div class="item-card">' +
@@ -743,6 +761,7 @@ export function renderDashboardHtml(): string {
               '<span>' + esc(t.title) + '</span>' +
             '</div>' +
             '<div class="item-desc">' + esc(t.category) + ' · ' + esc(t.summary) + '</div>' +
+            prInline +
           '</div>' +
           '<div class="item-actions">' +
             conflictTag +
@@ -764,6 +783,7 @@ export function renderDashboardHtml(): string {
       const dot = document.getElementById("status-dot");
       const label = document.getElementById("status-label");
       const startBtn = document.getElementById("start-shift-btn");
+      const resumeBtn = document.getElementById("resume-shift-btn");
       const stopBtn = document.getElementById("stop-shift-btn");
 
       if (snap.shiftRunning) {
@@ -771,12 +791,15 @@ export function renderDashboardHtml(): string {
         label.textContent = "LIVE";
         startBtn.disabled = true;
         startBtn.textContent = "6-Hour Shift Running";
+        resumeBtn.style.display = "none";
         stopBtn.style.display = "inline-block";
       } else {
         dot.className = "dot";
-        label.textContent = snap.checkpoint ? "FINISHED" : "READY";
+        label.textContent = snap.interrupted ? "INTERRUPTED" : snap.checkpoint ? "FINISHED" : "READY";
         startBtn.disabled = false;
         startBtn.textContent = "Start 6-Hour Shift";
+        resumeBtn.disabled = false;
+        resumeBtn.style.display = snap.interrupted ? "inline-block" : "none";
         stopBtn.style.display = "none";
       }
 

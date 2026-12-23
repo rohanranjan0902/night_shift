@@ -178,6 +178,7 @@ export async function createPullRequest(
     readonly body: string;
     readonly headBranch: string;
     readonly baseBranch?: string;
+    readonly needsHumanReview?: boolean;
   },
 ): Promise<GithubPullRequest> {
   if (!config.githubRepo || !config.githubToken) {
@@ -216,6 +217,22 @@ export async function createPullRequest(
     title: string;
     state: string;
   };
+
+  if (input.needsHumanReview) {
+    try {
+      await fetch(`https://api.github.com/repos/${ref.owner}/${ref.repo}/issues/${created.number}/labels`, {
+        method: "POST",
+        headers: {
+          ...githubHeaders(config.githubToken),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ labels: ["needs-human-review"] }),
+      });
+    } catch {
+      // Best-effort label; PR title and body already mark human review required.
+    }
+  }
+
   return {
     number: created.number,
     url: created.html_url,
@@ -231,27 +248,51 @@ export function buildPullRequestContent(
   task: NightWatchTask,
   verificationSummary: string,
   conflictResolved: boolean,
+  needsHumanReview = false,
 ): { title: string; body: string } {
   const cleanTitle = task.title.replace(/^\[Issue #\d+\]\s*/i, "").trim();
-  const title = task.issueNumber
+  const baseTitle = task.issueNumber
     ? `fix: ${cleanTitle} (#${task.issueNumber})`
     : `fix(nightwatch): ${cleanTitle}`;
+  const title = needsHumanReview ? `[Needs Human Review] ${baseTitle}` : baseTitle;
 
   const filesList =
     task.filesChanged.length > 0
       ? task.filesChanged.map((file) => `- \`${file}\``).join("\n")
       : "- See commit diff";
 
+  const reviewBanner = needsHumanReview
+    ? "> **Human Review Required (Do Not Auto-Merge):** NightWatch attempted this fix, but automated verification checks did not pass cleanly. Please review the changes and decide whether to adjust or merge manually."
+    : "> **Ready for human review & merge:** NightWatch never auto-merges PRs.";
+
+  const issueRef = task.issueNumber
+    ? needsHumanReview
+      ? `Related issue: #${task.issueNumber}`
+      : `Closes #${task.issueNumber}`
+    : "";
+
   const lines = [
+    needsHumanReview ? reviewBanner : "",
     "## Summary",
     task.issueNumber
-      ? `Automated overnight fix for #${task.issueNumber} (**${cleanTitle}**), built by **NightWatch** (Omega + Tirion) and verified before opening this PR.`
-      : `Automated overnight fix for **${cleanTitle}** (\`${task.id}\`), built by **NightWatch** (Omega + Tirion).`,
+      ? needsHumanReview
+        ? `Attempted overnight fix for #${task.issueNumber} (**${cleanTitle}**), opened by **NightWatch** for human review.`
+        : `Automated overnight fix for #${task.issueNumber} (**${cleanTitle}**), built by **NightWatch** (Omega + Tirion) and verified before opening this PR.`
+      : needsHumanReview
+        ? `Attempted overnight fix for **${cleanTitle}** (\`${task.id}\`), opened by **NightWatch** for human review.`
+        : `Automated overnight fix for **${cleanTitle}** (\`${task.id}\`), built by **NightWatch** (Omega + Tirion).`,
     "",
-    task.issueNumber ? `Closes #${task.issueNumber}` : "",
+    issueRef,
     "",
-    "## What Changed",
-    task.fixSummary ? task.fixSummary.slice(0, 800) : "Applied minimal fix and verified passing checks.",
+    needsHumanReview ? "## Why Human Review Is Needed" : "",
+    needsHumanReview ? task.lastError ?? verificationSummary : "",
+    needsHumanReview ? "" : "",
+    needsHumanReview ? "## What Was Attempted" : "## What Changed",
+    task.fixSummary
+      ? task.fixSummary.slice(0, 800)
+      : needsHumanReview
+        ? "NightWatch attempted changes on this branch; see diff and review notes above."
+        : "Applied minimal fix and verified passing checks.",
     "",
     "### Files Touched",
     filesList,
@@ -259,10 +300,11 @@ export function buildPullRequestContent(
     "## Verification & Checks",
     `- **Checks:** ${verificationSummary}`,
     `- **Merge Conflicts:** ${conflictResolved ? "Detected conflict with base branch and resolved cleanly before re-verifying tests." : "Merged cleanly with base branch (no conflicts)."}`,
+    `- **Merge Policy:** Only a human maintainer can merge this Pull Request.`,
     "",
     "---",
-    "> **Ready for human review & merge:** NightWatch never auto-merges PRs.",
-  ].filter((line, idx, arr) => !(line === "" && arr[idx - 1] === ""));
+    reviewBanner,
+  ].filter((line, idx, arr) => Boolean(line) || (idx > 0 && Boolean(arr[idx - 1])));
 
   return {
     title: title.slice(0, 120),

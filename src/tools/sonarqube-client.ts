@@ -7,6 +7,29 @@ export function isSonarConfigured(config: Pick<NightWatchConfig, "sonarToken" | 
 }
 
 /**
+ * Checks whether the configured SonarQube project key actually belongs to the active target repo
+ * (prevents gating an external GITHUB_REPO against NightWatch's own Sonar project).
+ */
+export function isSonarApplicableToTarget(
+  config: Pick<NightWatchConfig, "sonarToken" | "sonarProjectKey" | "githubRepo">,
+): boolean {
+  if (!isSonarConfigured(config)) {
+    return false;
+  }
+  if (process.env.NIGHTWATCH_SONAR_SCAN_TARGET === "true" || !config.githubRepo) {
+    return true;
+  }
+  const repoSlug = config.githubRepo
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, "")
+    .replace(/\.git$/i, "")
+    .toLowerCase();
+  const repoName = (repoSlug.split("/").pop() ?? "").replace(/[^a-z0-9]/g, "");
+  const normalizedKey = (config.sonarProjectKey ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  return Boolean(repoName && normalizedKey.includes(repoName));
+}
+
+/**
  * Validates that SONAR_TOKEN is accepted by SonarQube Cloud / Server.
  */
 export async function validateSonarToken(
@@ -134,7 +157,7 @@ export async function fetchOpenSonarIssues(
  * Fetches the current SonarQube Quality Gate status for the project.
  */
 export async function fetchSonarQualityGate(
-  config: Pick<NightWatchConfig, "sonarHostUrl" | "sonarToken" | "sonarProjectKey">,
+  config: Pick<NightWatchConfig, "sonarHostUrl" | "sonarToken" | "sonarProjectKey" | "githubRepo">,
 ): Promise<SonarGateStatus> {
   if (!config.sonarToken || !config.sonarProjectKey) {
     return {
@@ -144,45 +167,62 @@ export async function fetchSonarQualityGate(
       conditions: [],
     };
   }
-
-  const url = new URL("/api/qualitygates/project_status", config.sonarHostUrl);
-  url.searchParams.set("projectKey", config.sonarProjectKey);
-
-  const response = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${config.sonarToken}`,
-      Accept: "application/json",
-    },
-  });
-
-  if (!response.ok) {
+  if (!isSonarApplicableToTarget(config)) {
     return {
-      configured: true,
+      configured: false,
       status: "NONE",
-      details: `SonarQube Quality Gate API returned ${response.status} ${response.statusText}.`,
+      details: `Sonar project "${config.sonarProjectKey}" tracks another repo (skipped for ${config.githubRepo}).`,
       conditions: [],
     };
   }
 
-  const payload = (await response.json()) as {
-    projectStatus?: {
-      status?: "OK" | "ERROR" | "WARN" | "NONE";
-      conditions?: Array<{
-        metricKey: string;
-        status: string;
-        actualValue?: string;
-      }>;
-    };
-  };
+  try {
+    const url = new URL("/api/qualitygates/project_status", config.sonarHostUrl);
+    url.searchParams.set("projectKey", config.sonarProjectKey);
 
-  const status = payload.projectStatus?.status ?? "NONE";
-  const conditions = payload.projectStatus?.conditions ?? [];
-  return {
-    configured: true,
-    status,
-    details: status === "OK" ? "SonarQube Quality Gate passed." : `SonarQube Quality Gate status: ${status}`,
-    conditions,
-  };
+    const response = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${config.sonarToken}`,
+        Accept: "application/json",
+      },
+    });
+
+    if (!response.ok) {
+      return {
+        configured: true,
+        status: "NONE",
+        details: `SonarQube Quality Gate API returned ${response.status} ${response.statusText}.`,
+        conditions: [],
+      };
+    }
+
+    const payload = (await response.json()) as {
+      projectStatus?: {
+        status?: "OK" | "ERROR" | "WARN" | "NONE";
+        conditions?: Array<{
+          metricKey: string;
+          status: string;
+          actualValue?: string;
+        }>;
+      };
+    };
+
+    const status = payload.projectStatus?.status ?? "NONE";
+    const conditions = payload.projectStatus?.conditions ?? [];
+    return {
+      configured: true,
+      status,
+      details: status === "OK" ? "SonarQube Quality Gate passed." : `SonarQube Quality Gate status: ${status}`,
+      conditions,
+    };
+  } catch (err: unknown) {
+    return {
+      configured: true,
+      status: "NONE",
+      details: err instanceof Error ? err.message : String(err),
+      conditions: [],
+    };
+  }
 }
 
 /**

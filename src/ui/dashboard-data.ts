@@ -1,7 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { redactSecrets, type NightWatchConfig } from "../config.js";
-import { buildMorningReportData, buildPlainEnglishSummary } from "../reporting/morning-report.js";
+import { readCumulativeRunLogs } from "../logging/shift-logger.js";
+import {
+  buildMorningReportData,
+  buildPlainEnglishSummary,
+  renderMorningReportMarkdown,
+  summarizeTaskForHumans,
+} from "../reporting/morning-report.js";
 import { CheckpointManager } from "../state/checkpoint.js";
 import type { ShiftCheckpointState, ShiftLogEntry, TaskSource } from "../types.js";
 
@@ -33,6 +39,7 @@ export interface DashboardSnapshot {
   readonly sonarConfigured: boolean;
   readonly sonarProjectKey?: string;
   readonly shiftRunning: boolean;
+  readonly interrupted: boolean;
   readonly headline: string;
   readonly story: string;
   readonly humanTasks: HumanTaskItem[];
@@ -66,8 +73,7 @@ export function loadDashboardSnapshot(
   const checkpoint = CheckpointManager.readExisting(config.stateDir) ?? null;
 
   const logFile = resolveLogFile(config.runsDir, checkpoint?.runId);
-  const rawLines = logFile ? readTailLines(logFile.fullPath, 200) : [];
-  const logLines = rawLines.map((line) => redactSecrets(line));
+  const logLines = readCumulativeRunLogs(config.runsDir, checkpoint?.runId);
 
   const jsonlPath = logFile ? logFile.fullPath.replace(/\.log$/, ".jsonl") : undefined;
   const logEntries = jsonlPath && fs.existsSync(jsonlPath) ? parseJsonlEntries(jsonlPath, 200) : [];
@@ -75,24 +81,38 @@ export function loadDashboardSnapshot(
   const report = resolveMorningReport(config.reportsDir, checkpoint?.runId);
   const targetDir = checkpoint?.targetDir ?? config.targetDir;
   const projectName = config.githubRepo ?? path.basename(targetDir);
+  const liveRunning = shiftRunning || isShiftPidAlive(config.stateDir);
+  const interrupted = !liveRunning && checkpoint?.status === "running";
 
   let headline = "Ready when you are.";
   let story = "Connect a GitHub repository and start a 6-hour shift to fix issues while you sleep.";
+  let liveMarkdown: string | null = report ? redactSecrets(report.content) : null;
 
   if (checkpoint) {
-    const data = buildMorningReportData(checkpoint, {
-      configured: Boolean(config.sonarToken && config.sonarProjectKey),
-      status: "NONE",
-      details: "",
-      conditions: [],
-    });
+    const data = buildMorningReportData(
+      checkpoint,
+      {
+        configured: Boolean(config.sonarToken && config.sonarProjectKey),
+        status: "NONE",
+        details: "",
+        conditions: [],
+      },
+      logLines,
+    );
     const plain = buildPlainEnglishSummary(data);
-    headline = checkpoint.status === "running" || shiftRunning
-      ? "Working through your project right now."
-      : plain.headline;
-    story = checkpoint.status === "running" || shiftRunning
-      ? "NightWatch is checking issues, applying safe fixes, and testing every change automatically."
-      : plain.story;
+    if (liveRunning || !liveMarkdown) {
+      liveMarkdown = renderMorningReportMarkdown(data);
+    }
+    if (liveRunning) {
+      headline = "Working through your project right now.";
+      story = "NightWatch is checking issues, applying safe fixes, and testing every change automatically.";
+    } else if (interrupted) {
+      headline = "Previous shift was interrupted.";
+      story = "Your saved progress is intact. Click Resume Shift to pick up where it stopped, or Start 6-Hour Shift for a fresh run.";
+    } else {
+      headline = plain.headline;
+      story = plain.story;
+    }
   }
 
   const humanTasks = (checkpoint?.tasks ?? []).map(toHumanTask);
@@ -107,7 +127,8 @@ export function loadDashboardSnapshot(
     modelSpec: config.modelSpec,
     sonarConfigured: Boolean(config.sonarToken && config.sonarProjectKey),
     sonarProjectKey: config.sonarProjectKey,
-    shiftRunning: shiftRunning || checkpoint?.status === "running",
+    shiftRunning: liveRunning,
+    interrupted,
     headline,
     story,
     humanTasks,
@@ -117,8 +138,26 @@ export function loadDashboardSnapshot(
     logLines,
     logEntries,
     morningReportFileName: report?.fileName ?? null,
-    morningReportMarkdown: report ? redactSecrets(report.content) : null,
+    morningReportMarkdown: liveMarkdown,
   };
+}
+
+function isShiftPidAlive(stateDir: string): boolean {
+  const pidPath = path.join(stateDir, "shift.pid");
+  if (!fs.existsSync(pidPath)) {
+    return false;
+  }
+  const raw = fs.readFileSync(pidPath, "utf8").trim();
+  const pid = Number.parseInt(raw, 10);
+  if (!Number.isFinite(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function toHumanTask(task: ShiftCheckpointState["tasks"][number]): HumanTaskItem {
@@ -138,17 +177,20 @@ function toHumanTask(task: ShiftCheckpointState["tasks"][number]): HumanTaskItem
     statusKey = "attention";
   }
 
+  const plainSummary = summarizeTaskForHumans(task);
   let summary: string;
   if (task.status === "completed") {
     summary = task.prUrl
-      ? "Fixed, verified, and opened as a Pull Request ready for you to merge."
-      : "Fixed and verified cleanly with automated checks.";
+      ? `${plainSummary} — Ready for your approval and merge.`
+      : plainSummary;
   } else if (task.status === "needs_human" || task.status === "failed") {
-    summary = "Tried fixing automatically, but checks did not pass—kept your code safe and flagged for you.";
+    summary = task.prUrl
+      ? `${plainSummary} — Opened PR #${task.prNumber ?? ""} for human review before merging.`
+      : "Tried fixing automatically, but checks did not pass—kept your code safe and flagged for you.";
   } else if (statusKey === "active") {
     summary = "Currently applying a fix and running safety checks.";
   } else {
-    summary = "Queued for the next check.";
+    summary = plainSummary || "Queued for the next check.";
   }
 
   return {

@@ -57,7 +57,7 @@ describe("Workspace scanner & Omega team assembly", () => {
     process.env.NIGHTWATCH_QUIET = "true";
     const runtime = createNightWatchTeam(config, manager, logger);
     expect(runtime.team.id).toBe("nightwatch-team");
-    expect(runtime.tools.all).toHaveLength(4);
+    expect(runtime.tools.all).toHaveLength(5);
 
     // Run scanner tool directly via Omega tool contract
     const scanOut = (await runtime.tools.scanTargetRepo.execute(

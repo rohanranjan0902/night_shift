@@ -6,6 +6,7 @@ import type { CheckpointManager } from "../state/checkpoint.js";
 import {
   branchNameForTask,
   commitAndPushBranch,
+  ensureReviewableBranchCommit,
   ensureTargetRepoReady,
   prepareIssueBranch,
   returnToBaseBranch,
@@ -20,6 +21,7 @@ import {
 import {
   fetchOpenSonarIssues,
   fetchSonarQualityGate,
+  isSonarApplicableToTarget,
   isSonarConfigured,
   runSonarScanner,
   sonarIssuesToTasks,
@@ -38,6 +40,44 @@ import {
 
 function hasStandaloneGitRepo(targetDir: string): boolean {
   return fs.existsSync(path.join(targetDir, ".git"));
+}
+
+async function openHumanReviewPrOnBranch(
+  config: Pick<NightWatchConfig, "targetDir" | "githubBaseBranch" | "githubToken" | "githubRepo">,
+  task: ReturnType<CheckpointManager["getState"]>["tasks"][number],
+  branchName: string,
+  verificationSummary: string,
+  conflictResolved: boolean,
+  reason: string,
+): Promise<{ prUrl?: string; prNumber?: number; error?: string }> {
+  await ensureReviewableBranchCommit(config.targetDir, config.githubBaseBranch, task, reason);
+  const pushRes = await commitAndPushBranch(
+    config.targetDir,
+    branchName,
+    `wip(needs-human): ${task.title}`,
+    config.githubToken,
+  );
+  let prUrl: string | undefined;
+  let prNumber: number | undefined;
+  let prError: string | undefined = pushRes.error;
+  if (pushRes.pushed) {
+    try {
+      const prBody = buildPullRequestContent(task, verificationSummary, conflictResolved, true);
+      const pr = await createPullRequest(config, {
+        title: prBody.title,
+        body: prBody.body,
+        headBranch: branchName,
+        baseBranch: config.githubBaseBranch,
+        needsHumanReview: true,
+      });
+      prUrl = pr.url;
+      prNumber = pr.number;
+    } catch (err: unknown) {
+      prError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  await returnToBaseBranch(config.targetDir, config.githubBaseBranch);
+  return { prUrl, prNumber, error: prError };
 }
 
 /**
@@ -80,7 +120,7 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
       let sonarTasks: ReturnType<typeof sonarIssuesToTasks> = [];
       let sonarNote = "SonarQube Cloud unconfigured; ran local scanner only.";
 
-      if (isSonarConfigured(config)) {
+      if (isSonarApplicableToTarget(config)) {
         try {
           const issues = await fetchOpenSonarIssues(config);
           sonarTasks = sonarIssuesToTasks(issues, config.maxRetriesPerTask);
@@ -88,6 +128,8 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
         } catch (err: unknown) {
           sonarNote = `SonarQube fetch failed: ${err instanceof Error ? err.message : String(err)}`;
         }
+      } else if (isSonarConfigured(config)) {
+        sonarNote = `Skipped SonarQube project "${config.sonarProjectKey}" (tracks a different repo than ${config.githubRepo}).`;
       }
 
       const combined = [...githubTasks, ...sonarTasks, ...localTasks];
@@ -142,7 +184,7 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
       });
 
       const res = await invokeTirionHeadless(config, config.targetDir, task);
-      const changedFiles = await getChangedFiles(config.targetDir);
+      const changedFiles = await getChangedFiles(config.targetDir, config.githubBaseBranch);
 
       if (!res.ok) {
         checkpoint.transitionTask(id, {
@@ -177,8 +219,17 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
     execute: async ({ taskId }): Promise<JsonObject> => {
       const id = String(taskId);
       const task = checkpoint.getState().tasks.find((t) => t.id === id);
+      const liveChangedFiles = await getChangedFiles(config.targetDir, config.githubBaseBranch);
+      const taskMentionedPaths = task
+        ? `${task.title}\n${task.description}`.match(/[\w./-]+\.(?:ts|tsx|js|mjs|cjs)/g) ?? []
+        : [];
       const matchedTest = task
-        ? findMatchingTestFile(config.targetDir, [task.filePath, ...task.filesChanged])
+        ? findMatchingTestFile(config.targetDir, [
+            task.filePath,
+            ...task.filesChanged,
+            ...liveChangedFiles,
+            ...taskMentionedPaths,
+          ])
         : undefined;
       let tests = matchedTest
         ? await runTargetTestFile(config.targetDir, matchedTest)
@@ -297,7 +348,7 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
           completedAt: new Date().toISOString(),
         });
       } else {
-        const failureText = truncateOutput(
+        let failureText = truncateOutput(
           [
             tests.exitCode !== 0 ? `Tests failed:\n${tests.combined}` : "",
             tsc.exitCode !== 0 ? `Typecheck failed:\n${tsc.combined}` : "",
@@ -310,10 +361,34 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
         );
 
         const exhausted = task ? task.attempts >= task.maxAttempts : true;
+        if (exhausted && task && usesGitBranch && !config.dryRun && config.githubAutoPr) {
+          const updatedTask = checkpoint.transitionTask(id, {
+            lastError: failureText,
+            testsPassed: tests.exitCode === 0,
+            sonarGatePassed: sonarPassed,
+          });
+          const pr = await openHumanReviewPrOnBranch(
+            config,
+            updatedTask,
+            branchName,
+            `${summary} (NEEDS HUMAN REVIEW)`,
+            conflictResolved,
+            failureText,
+          );
+          prUrl = pr.prUrl;
+          prNumber = pr.prNumber;
+          if (pr.error) {
+            failureText = truncateOutput(`${failureText}\n\nGitHub PR error: ${pr.error}`, 1400);
+          }
+        }
+
         checkpoint.transitionTask(id, {
           status: exhausted ? "needs_human" : "pending",
           testsPassed: tests.exitCode === 0,
           sonarGatePassed: sonarPassed,
+          branchName: exhausted && usesGitBranch ? branchName : task?.branchName,
+          prNumber,
+          prUrl,
           lastError: failureText,
         });
       }
@@ -324,6 +399,40 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
         sonarGate: gate.status,
         prUrl: prUrl ?? "",
       };
+    },
+  });
+
+  const publishHumanReviewPr = tool<{ taskId: string; reason?: string }, JsonObject>({
+    name: "publish_human_review_pr",
+    description: "Push attempted edits (or review context) to the issue branch and open a Needs Human Review PR.",
+    inputSchema: {
+      taskId: "string",
+    },
+    execute: async ({ taskId, reason }): Promise<JsonObject> => {
+      const id = String(taskId);
+      const task = checkpoint.getState().tasks.find((t) => t.id === id);
+      if (!task || !hasStandaloneGitRepo(config.targetDir) || config.dryRun || !config.githubAutoPr) {
+        return { created: false };
+      }
+
+      const branchName = branchNameForTask(task);
+      const detail = reason ?? task.lastError ?? "Automated fix attempt failed and needs human review.";
+      const pr = await openHumanReviewPrOnBranch(
+        config,
+        task,
+        branchName,
+        "Attempted fix requires human review",
+        Boolean(task.conflictResolved),
+        detail,
+      );
+      checkpoint.transitionTask(id, {
+        status: "needs_human",
+        branchName,
+        prNumber: pr.prNumber,
+        prUrl: pr.prUrl,
+        lastError: detail,
+      });
+      return { created: Boolean(pr.prUrl), prUrl: pr.prUrl ?? "", prNumber: pr.prNumber ?? 0 };
     },
   });
 
@@ -347,7 +456,8 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
     scanTargetRepo,
     runTirionFix,
     verifyChangesAndSonarGate,
+    publishHumanReviewPr,
     revertUnverifiedChanges,
-    all: [scanTargetRepo, runTirionFix, verifyChangesAndSonarGate, revertUnverifiedChanges],
+    all: [scanTargetRepo, runTirionFix, verifyChangesAndSonarGate, publishHumanReviewPr, revertUnverifiedChanges],
   };
 }

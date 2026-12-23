@@ -139,6 +139,8 @@ export function createNightWatchTeam(
       return { status: "idle" };
     }
 
+    const beforeAttempts = nextTask.attempts;
+
     if (usesLiveModel) {
       try {
         logger.log({
@@ -172,9 +174,14 @@ export function createNightWatchTeam(
       }
     }
 
-    // Ensure deterministic, checkpointed execution if the task is still pending after workflow step
+    // Ensure deterministic execution if the workflow hasn't already processed an attempt this cycle
     const currentTask = checkpoint.getState().tasks.find((t) => t.id === nextTask.id);
-    if (!currentTask || currentTask.status === "completed" || currentTask.status === "needs_human") {
+    if (
+      !currentTask ||
+      currentTask.status === "completed" ||
+      currentTask.status === "needs_human" ||
+      currentTask.attempts > beforeAttempts
+    ) {
       return { processedTaskId: nextTask.id, status: currentTask?.status ?? "completed" };
     }
 
@@ -201,9 +208,15 @@ export function createNightWatchTeam(
         event: "Tirion fix attempt did not succeed",
         detail: { error: fixResult.error },
       });
-      await tools.revertUnverifiedChanges.execute({ targetDir: config.targetDir }, {} as never);
       const updated = checkpoint.getState().tasks.find((t) => t.id === nextTask.id);
       const exhausted = updated ? updated.attempts >= updated.maxAttempts : true;
+      if (exhausted) {
+        await tools.publishHumanReviewPr.execute(
+          { taskId: nextTask.id, reason: fixResult.error },
+          {} as never,
+        );
+      }
+      await tools.revertUnverifiedChanges.execute({ targetDir: config.targetDir }, {} as never);
       checkpoint.transitionTask(nextTask.id, {
         status: exhausted ? "needs_human" : "pending",
       });
@@ -224,12 +237,15 @@ export function createNightWatchTeam(
     )) as { passed: boolean; summary: string; sonarGate: string };
 
     if (!verifyResult.passed) {
+      const afterVerify = checkpoint.getState().tasks.find((t) => t.id === nextTask.id);
       logger.log({
         cycle,
         agent: "verifier",
         level: "warn",
         taskId: nextTask.id,
-        event: `Verification failed (${verifyResult.summary}); reverting unverified edits`,
+        event: afterVerify?.prUrl
+          ? `Verification failed (${verifyResult.summary}); opened PR #${afterVerify.prNumber ?? ""} for human review`
+          : `Verification failed (${verifyResult.summary}); reverting unverified edits`,
       });
       await tools.revertUnverifiedChanges.execute({ targetDir: config.targetDir }, {} as never);
       return { processedTaskId: nextTask.id, status: "verification_failed" };

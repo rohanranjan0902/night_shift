@@ -87,6 +87,17 @@ export async function ensureTargetRepoReady(
 ): Promise<{ ready: boolean; cloned: boolean; detail: string }> {
   const gitFolder = path.join(config.targetDir, ".git");
   if (fs.existsSync(gitFolder)) {
+    const remoteCheck = await runGit(config.targetDir, ["remote", "get-url", "origin"]);
+    if (remoteCheck.exitCode === 0 && config.githubRepo) {
+      await runGit(config.targetDir, ["merge", "--abort"]);
+      await runGit(config.targetDir, ["reset", "--hard", "HEAD"]);
+      await runGit(config.targetDir, ["clean", "-fd"]);
+      const fetchRes = await runGit(config.targetDir, ["fetch", "origin", config.githubBaseBranch], config.githubToken);
+      if (fetchRes.exitCode === 0) {
+        await runGit(config.targetDir, ["checkout", config.githubBaseBranch]);
+        await runGit(config.targetDir, ["reset", "--hard", `origin/${config.githubBaseBranch}`]);
+      }
+    }
     return { ready: true, cloned: false, detail: `Using existing git workspace at ${config.targetDir}` };
   }
 
@@ -164,7 +175,18 @@ export async function prepareIssueBranch(
   }
 
   if (hasOriginRemote) {
-    await runGit(targetDir, ["pull", "--ff-only", "origin", baseBranch], githubToken);
+    const fetchRes = await runGit(targetDir, ["fetch", "origin", baseBranch], githubToken);
+    if (fetchRes.exitCode === 0) {
+      const syncRes = await runGit(targetDir, ["reset", "--hard", `origin/${baseBranch}`]);
+      if (syncRes.exitCode !== 0) {
+        return {
+          isGitRepo: true,
+          branchName,
+          hasOriginRemote,
+          error: `Could not sync "${baseBranch}" to origin/${baseBranch}: ${syncRes.combined}`,
+        };
+      }
+    }
   }
 
   const createBranch = await runGit(targetDir, ["checkout", "-B", branchName]);
@@ -300,12 +322,10 @@ export async function commitAndPushBranch(
     return { committed, pushed: false, commitSha };
   }
 
-  const pushRes = await runGit(
-    targetDir,
-    ["push", "-u", "origin", `HEAD:${branchName}`],
-    githubToken,
-    90_000,
-  );
+  const pushArgs = branchName.startsWith("nightwatch/")
+    ? ["push", "--force", "-u", "origin", `HEAD:${branchName}`]
+    : ["push", "-u", "origin", `HEAD:${branchName}`];
+  const pushRes = await runGit(targetDir, pushArgs, githubToken, 90_000);
   if (pushRes.exitCode !== 0) {
     return {
       committed,
@@ -316,6 +336,50 @@ export async function commitAndPushBranch(
   }
 
   return { committed, pushed: true, commitSha };
+}
+
+/**
+ * Ensures the task branch has at least one commit ahead of `baseBranch` so GitHub can open
+ * a `[Needs Human Review]` PR even if no code edits remained on disk.
+ */
+export async function ensureReviewableBranchCommit(
+  targetDir: string,
+  baseBranch: string,
+  task: Pick<NightWatchTask, "id" | "title" | "issueNumber">,
+  reason: string,
+): Promise<{ createdNote: boolean; notePath?: string }> {
+  const status = await runGit(targetDir, ["status", "--porcelain"]);
+  if (status.stdout.trim()) {
+    return { createdNote: false };
+  }
+
+  const ahead = await runGit(targetDir, ["rev-list", "--count", `${baseBranch}..HEAD`]);
+  const aheadCount = Number.parseInt(ahead.stdout.trim(), 10);
+  if (Number.isFinite(aheadCount) && aheadCount > 0) {
+    return { createdNote: false };
+  }
+
+  const safeId = trimEdgeHyphens(task.id.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")) || "task";
+  const relPath = path.join(".nightwatch", `human-review-${safeId}.md`);
+  const fullPath = path.join(targetDir, relPath);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(
+    fullPath,
+    [
+      `# Human Review Needed: ${task.title}`,
+      "",
+      `- **Task ID:** \`${task.id}\``,
+      task.issueNumber ? `- **Issue:** #${task.issueNumber}` : "",
+      `- **Reason:** ${redactSecrets(reason)}`,
+      "",
+      "NightWatch escalated this branch for human review and never auto-merges PRs.",
+      "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+    "utf8",
+  );
+  return { createdNote: true, notePath: relPath };
 }
 
 export async function returnToBaseBranch(targetDir: string, baseBranch: string): Promise<void> {

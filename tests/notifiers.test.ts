@@ -63,6 +63,7 @@ describe("Morning Report Notifiers (Discord, Telegram, Email)", () => {
     const data = buildMorningReportData(sampleState, gate);
     const config = {
       ...loadConfig(),
+      slackWebhookUrl: undefined,
       discordWebhookUrl: undefined,
       telegramBotToken: undefined,
       telegramChatId: undefined,
@@ -74,17 +75,22 @@ describe("Morning Report Notifiers (Discord, Telegram, Email)", () => {
     };
 
     const receipts = await deliverMorningReport(config, data);
-    expect(receipts).toHaveLength(3);
+    expect(receipts).toHaveLength(4);
     expect(receipts.every((r) => r.status === "skipped")).toBe(true);
   });
 
-  it("delivers rich plain-English payloads to Discord, Telegram, and Resend email", async () => {
-    const data = buildMorningReportData(sampleState, gate);
+  it("delivers rich plain-English payloads + cumulative logs to Slack, Discord, Telegram, and Email", async () => {
+    const cumulativeLogs = [
+      "[2026-12-22T00:05:00.000Z] [INFO] [cycle=1] [fixer] Fixed discount math",
+      "[2026-12-22T03:00:00.000Z] [WARN] [cycle=12] [verifier] Opened human-review PR",
+    ];
+    const data = buildMorningReportData(sampleState, gate, cumulativeLogs);
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true, id: "msg-1" }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
     const config = {
       ...loadConfig(),
+      slackWebhookUrl: "https://hooks.slack.com/services/T000/B000/XYZ",
       discordWebhookUrl: "https://discord.com/api/webhooks/123/abc",
       telegramBotToken: "123456:TEST_TOKEN",
       telegramChatId: "999888777",
@@ -95,22 +101,28 @@ describe("Morning Report Notifiers (Discord, Telegram, Email)", () => {
 
     const receipts = await deliverMorningReport(config, data);
     expect(receipts.map((r) => [r.channel, r.status])).toEqual([
+      ["slack", "sent"],
       ["discord", "sent"],
       ["telegram", "sent"],
       ["email", "sent"],
     ]);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
 
-    const discordCall = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(discordCall[0]).toBe("https://discord.com/api/webhooks/123/abc");
-    expect(String(discordCall[1].body)).toContain("Morning Report: demo-shop");
+    const slackCall = fetchMock.mock.calls.find((c) => String((c as unknown[])[0]).includes("hooks.slack.com")) as unknown as [string, RequestInit];
+    expect(slackCall).toBeTruthy();
+    expect(String(slackCall[1].body)).toContain("NightWatch Morning Summary");
+    expect(String(slackCall[1].body)).toContain("Fixed discount math");
+    expect(String(slackCall[1].body)).toContain("Opened human-review PR");
 
-    const telegramCall = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
-    expect(telegramCall[0]).toContain("api.telegram.org/bot123456:TEST_TOKEN/sendMessage");
+    const discordCalls = fetchMock.mock.calls.filter((c) => String((c as unknown[])[0]).includes("discord.com")) as unknown as Array<[string, RequestInit]>;
+    expect(discordCalls.length).toBeGreaterThanOrEqual(2);
+    expect(String(discordCalls[0]?.[1].body)).toContain("Morning Report: demo-shop");
+    expect(String(discordCalls[1]?.[1].body)).toContain("Fixed discount math");
+
+    const telegramCall = fetchMock.mock.calls.find((c) => String((c as unknown[])[0]).includes("api.telegram.org")) as unknown as [string, RequestInit];
     expect(String(telegramCall[1].body)).toContain("Honest confession");
 
-    const emailCall = fetchMock.mock.calls[2] as unknown as [string, RequestInit];
-    expect(emailCall[0]).toBe("https://api.resend.com/emails");
+    const emailCall = fetchMock.mock.calls.find((c) => String((c as unknown[])[0]).includes("api.resend.com")) as unknown as [string, RequestInit];
     expect(String(emailCall[1].body)).toContain("Good Morning");
+    expect(String(emailCall[1].body)).toContain("Cumulative Shift Logs");
   });
 });

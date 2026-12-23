@@ -138,6 +138,62 @@ describe("GitHub client & PR generation", () => {
     expect(pr.number).toBe(99);
     expect(fetchMock).toHaveBeenCalledTimes(1); // Only GET /pulls, did not POST duplicate
   });
+
+  it("marks Needs Human Review PRs clearly while keeping merge manual", async () => {
+    const failedTask: NightWatchTask = {
+      id: "gh-issue:55",
+      source: "github_issue",
+      severity: "critical",
+      title: "[Issue #55] Fix edge-case checkout crash",
+      description: "Fix crash",
+      issueNumber: 55,
+      branchName: "nightwatch/issue-55",
+      status: "needs_human",
+      attempts: 2,
+      maxAttempts: 2,
+      lastError: "Unit test edge case failed after 2 attempts",
+      fixSummary: "Added null guard in checkout helper",
+      filesChanged: ["src/checkout.ts"],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const reviewPr = buildPullRequestContent(failedTask, "tests=FAIL (NEEDS HUMAN REVIEW)", false, true);
+    expect(reviewPr.title).toBe("[Needs Human Review] fix: Fix edge-case checkout crash (#55)");
+    expect(reviewPr.body).toContain("Human Review Required");
+    expect(reviewPr.body).toContain("Related issue: #55");
+    expect(reviewPr.body).toContain("Unit test edge case failed after 2 attempts");
+    expect(reviewPr.body).toContain("Only a human maintainer can merge");
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            number: 101,
+            html_url: "https://github.com/acme/shop/pull/101",
+            title: reviewPr.title,
+            state: "open",
+          }),
+          { status: 201 },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const created = await createPullRequest(
+      { githubRepo: "acme/shop", githubToken: "ghp_test", githubBaseBranch: "main" },
+      {
+        title: reviewPr.title,
+        body: reviewPr.body,
+        headBranch: "nightwatch/issue-55",
+        needsHumanReview: true,
+      },
+    );
+    expect(created.number).toBe(101);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe("Git branch & conflict workflow", () => {

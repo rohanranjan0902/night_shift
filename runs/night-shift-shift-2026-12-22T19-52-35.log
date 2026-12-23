@@ -1,0 +1,9 @@
+[2026-12-22T19:52:35.365Z] [INFO] [cycle=0] [orchestrator] Started new NightWatch shift for 6h (target=/Users/rohanranjanprasad/Desktop/night_shift/workspaces/rohanranjan0902__demo-buggy-shop, dryRun=false)
+[2026-12-22T19:52:36.273Z] [INFO] [cycle=0] [orchestrator] Using existing git workspace at /Users/rohanranjanprasad/Desktop/night_shift/workspaces/rohanranjan0902__demo-buggy-shop
+[2026-12-22T19:52:36.279Z] [INFO] [cycle=1] [scanner] Scanning target workspace /Users/rohanranjanprasad/Desktop/night_shift/workspaces/rohanranjan0902__demo-buggy-shop
+[2026-12-22T19:52:39.522Z] [INFO] [cycle=1] [scanner] Workspace scan finished {"discoveredTotal":27,"newlyQueued":27,"pendingTotal":27,"githubNote":"Fetched 12 open GitHub issue(s).","sonarNote":"Skipped SonarQube project \"rohanranjan0902_night_shift\" (tracks a different repo than rohanranjan0902/demo-buggy-shop)."}
+[2026-12-22T19:52:39.522Z] [INFO] [cycle=1] [orchestrator] task=gh-issue:12 Dispatching Omega team workflow with model gemini:gemini-2.5-flash
+[2026-12-22T19:53:07.688Z] [INFO] [cycle=1] [reporter] task=gh-issue:12 Omega workflow cycle completed {"workflowStatus":"succeeded"}
+[2026-12-22T19:53:07.701Z] [INFO] [cycle=1] [orchestrator] task=gh-issue:12 Cycle 1 finished with status=completed
+[2026-12-22T19:53:07.703Z] [INFO] [cycle=1] [orchestrator] Reached maxCycles=1; wrapping up shift.
+[2026-12-22T19:53:07.714Z] [INFO] [cycle=1] [reporter] Morning Report generated at /Users/rohanranjanprasad/Desktop/night_shift/reports/morning-report-shift-2026-12-22T19-52-35.md (latest: /Users/rohanranjanprasad/Desktop/night_shift/reports/latest-morning-report.md)

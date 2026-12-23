@@ -1,7 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 import { loadConfig, type NightWatchConfig } from "../config.js";
+import { readCumulativeRunLogs } from "../logging/shift-logger.js";
 import { buildMorningReportData } from "../reporting/morning-report.js";
 import { deliverMorningReport } from "../reporting/notifiers.js";
 import { CheckpointManager } from "../state/checkpoint.js";
@@ -53,18 +56,24 @@ export function createDashboardHandler(baseConfig: NightWatchConfig): http.Reque
     }
 
     if (reqPath === "/api/notify" && req.method === "POST") {
-      const freshConfig = refreshConfigSafely(baseConfig);
-      const state = CheckpointManager.readExisting(freshConfig.stateDir);
-      if (!state) {
-        res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: "No finished shift available yet." }));
-        return;
+      try {
+        const freshConfig = refreshConfigSafely(baseConfig);
+        const state = CheckpointManager.readExisting(freshConfig.stateDir);
+        if (!state) {
+          res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: "No shift started yet. Start a shift first to collect updates and logs." }));
+          return;
+        }
+        const gate = await fetchSonarQualityGate(freshConfig);
+        const cumulativeLogs = readCumulativeRunLogs(freshConfig.runsDir, state.runId);
+        const data = buildMorningReportData(state, gate, cumulativeLogs);
+        const receipts = await deliverMorningReport(freshConfig, data);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ receipts, logLineCount: cumulativeLogs.length }));
+      } catch (err: unknown) {
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
       }
-      const gate = await fetchSonarQualityGate(freshConfig);
-      const data = buildMorningReportData(state, gate);
-      const receipts = await deliverMorningReport(freshConfig, data);
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ receipts }));
       return;
     }
 
@@ -77,6 +86,7 @@ export function createDashboardHandler(baseConfig: NightWatchConfig): http.Reque
 
       const body = await readJsonBody(req);
       const githubRepo = typeof body.githubRepo === "string" ? body.githubRepo.trim() : "";
+      const resume = body.resume === true;
       const freshConfig = refreshConfigSafely(baseConfig, githubRepo || undefined);
 
       const args = [
@@ -86,14 +96,18 @@ export function createDashboardHandler(baseConfig: NightWatchConfig): http.Reque
         "shift",
         "--duration-hours",
         "6",
-        "--fresh",
       ];
+      if (!resume) {
+        args.push("--fresh");
+      }
       if (githubRepo) {
         args.push("--github", githubRepo);
       } else if (freshConfig.githubRepo) {
         args.push("--github", freshConfig.githubRepo);
       }
 
+      fs.mkdirSync(freshConfig.runsDir, { recursive: true });
+      const errLogFd = fs.openSync(path.join(freshConfig.runsDir, "ui-shift.log"), "a");
       const child = spawn(process.execPath, args, {
         cwd: process.cwd(),
         env: {
@@ -102,8 +116,9 @@ export function createDashboardHandler(baseConfig: NightWatchConfig): http.Reque
           NIGHTWATCH_RUNS_DIR: freshConfig.runsDir,
           NIGHTWATCH_REPORTS_DIR: freshConfig.reportsDir,
         },
-        stdio: "ignore",
+        stdio: ["ignore", errLogFd, errLogFd],
       });
+      fs.closeSync(errLogFd);
 
       activeShiftProcess = child;
       child.once("exit", () => {
@@ -116,6 +131,7 @@ export function createDashboardHandler(baseConfig: NightWatchConfig): http.Reque
       res.end(
         JSON.stringify({
           started: true,
+          resumed: resume,
           target: githubRepo || freshConfig.githubRepo || freshConfig.targetDir,
           durationHours: 6,
         }),
@@ -124,14 +140,31 @@ export function createDashboardHandler(baseConfig: NightWatchConfig): http.Reque
     }
 
     if (reqPath === "/api/shift/stop" && req.method === "POST") {
-      if (!activeShiftProcess) {
+      if (activeShiftProcess) {
+        activeShiftProcess.kill("SIGTERM");
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ stopped: false, detail: "No UI-launched shift is currently running." }));
+        res.end(JSON.stringify({ stopped: true, detail: "Stop signal sent; finishing current safe step." }));
         return;
       }
-      activeShiftProcess.kill("SIGTERM");
+
+      const freshConfig = refreshConfigSafely(baseConfig);
+      const pidPath = path.join(freshConfig.stateDir, "shift.pid");
+      if (fs.existsSync(pidPath)) {
+        const pid = Number.parseInt(fs.readFileSync(pidPath, "utf8").trim(), 10);
+        if (Number.isFinite(pid) && pid > 0) {
+          try {
+            process.kill(pid, "SIGTERM");
+            res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ stopped: true, detail: "Stop signal sent to running shift." }));
+            return;
+          } catch {
+            fs.rmSync(pidPath, { force: true });
+          }
+        }
+      }
+
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ stopped: true, detail: "Stop signal sent; finishing current safe step." }));
+      res.end(JSON.stringify({ stopped: false, detail: "No shift is currently running." }));
       return;
     }
 

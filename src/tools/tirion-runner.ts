@@ -179,7 +179,7 @@ function buildTirionFixPrompt(task: NightWatchTask): string {
     rule,
     `Details:\n${task.description}`,
     retryContext,
-    "Instructions: Make the minimal, clean, well-typed code change to resolve this issue, add or update unit tests if appropriate, and run the project's tests to verify your edit.",
+    "Instructions: Make the minimal, clean, well-typed code change to resolve this issue, add or update unit tests if appropriate, and run ONLY the relevant test file to verify your edit. Do NOT run git commit or git push — NightWatch handles committing, conflict resolution, and Pull Request creation automatically.",
   ]
     .filter(Boolean)
     .join("\n");

@@ -1,5 +1,6 @@
 import { runAgent } from "@future-agi/omega-core";
 import { loadConfig, type CliOverrides } from "./config.js";
+import { readCumulativeRunLogs } from "./logging/shift-logger.js";
 import { buildMorningReportData, writeMorningReport } from "./reporting/morning-report.js";
 import { deliverMorningReport } from "./reporting/notifiers.js";
 import { runNightShift } from "./shift/runner.js";
@@ -212,7 +213,8 @@ async function handleReport(overrides: CliOverrides, send: boolean): Promise<voi
     return;
   }
   const gate = await fetchSonarQualityGate(config);
-  const data = buildMorningReportData(state, gate);
+  const cumulativeLogs = readCumulativeRunLogs(config.runsDir, state.runId);
+  const data = buildMorningReportData(state, gate, cumulativeLogs);
   const { reportPath, latestPath } = writeMorningReport(config.reportsDir, data);
   console.log(`Generated Morning Report:\n- ${reportPath}\n- ${latestPath}`);
 
@@ -234,7 +236,7 @@ function printHelp(): void {
 Usage:
   nightwatch shift [options]    Run (or resume) an overnight shift
   nightwatch status             Inspect current checkpoint state
-  nightwatch report [--send]    Generate Morning Report (and send to Discord/Telegram/Email)
+  nightwatch report [--send]    Generate Morning Report (and send to Slack/Discord/Telegram/Email)
   nightwatch ui [--port 3333]   Launch local NightWatch Control Room Web UI
   nightwatch doctor [--live]    Verify Node, Omega, Tirion CLI, and live API keys
 
@@ -249,7 +251,7 @@ Options:
   --run-id <id>                 Explicit run ID for logs & reports
   --fresh                       Ignore previous unfinished checkpoint and start fresh
   --dry-run                     Simulate Tirion edits without modifying files
-  --no-notify                   Skip Discord/Telegram/Email delivery at end of shift
+  --no-notify                   Skip Slack/Discord/Telegram/Email delivery at end of shift
 `);
 }
 

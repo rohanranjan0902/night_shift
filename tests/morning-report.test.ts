@@ -70,16 +70,23 @@ describe("Morning Report Generator", () => {
       conditions: [],
     };
 
-    const data = buildMorningReportData(state, gate);
+    const cumulativeLogs = [
+      "[2026-12-17T00:01:00.000Z] [INFO] [cycle=1] [scanner] Discovered 2 tasks",
+      "[2026-12-17T03:00:00.000Z] [WARN] [cycle=18] [verifier] Task 2 escalated with SONAR_TOKEN=super-secret-sonar-token-123",
+    ];
+    const data = buildMorningReportData(state, gate, cumulativeLogs);
     expect(data.durationMinutes).toBe(365);
     expect(data.completedTasks).toHaveLength(1);
     expect(data.failedTasks).toHaveLength(1);
+    expect(data.logs).toHaveLength(2);
 
     const md = renderMorningReportMarkdown(data);
     expect(md).toContain("NightWatch Morning Report");
     expect(md).toContain("Fix discount sign error");
     expect(md).toContain("Refactor complex parser");
     expect(md).toContain("SonarQube Quality Gate");
+    expect(md).toContain("## Cumulative Shift Logs (Start to Now)");
+    expect(md).toContain("Discovered 2 tasks");
     expect(md).not.toContain("super-secret-sonar-token-123");
     expect(md).toContain("[REDACTED:SONAR_TOKEN]");
 

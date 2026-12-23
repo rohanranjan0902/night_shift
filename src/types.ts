@@ -108,4 +108,5 @@ export interface MorningReportData {
   readonly pendingTasks: readonly NightWatchTask[];
   readonly sonarGate: SonarGateStatus;
   readonly notes: readonly string[];
+  readonly logs?: readonly string[];
 }

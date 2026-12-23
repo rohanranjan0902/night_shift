@@ -3,18 +3,64 @@ import nodemailer from "nodemailer";
 import { redactSecrets, type NightWatchConfig } from "../config.js";
 import type { MorningReportData } from "../types.js";
 import {
-  buildDiscordWebhookPayload,
+  buildDiscordTimelinePayloads,
+  buildDiscordWebhookPayloads,
   buildPlainEnglishSummary,
   renderMorningReportChatText,
   renderMorningReportEmailHtml,
+  renderSlackPayloads,
 } from "./morning-report.js";
 
-export type NotificationChannel = "discord" | "telegram" | "email";
+export type NotificationChannel = "slack" | "discord" | "telegram" | "email";
 
 export interface NotificationReceipt {
   readonly channel: NotificationChannel;
   readonly status: "sent" | "skipped" | "failed";
   readonly detail: string;
+}
+
+/**
+ * Sends the cumulative Morning Summary and all logs from shift start to Slack via Webhook.
+ */
+export async function sendSlackNotification(
+  webhookUrl: string | undefined,
+  data: MorningReportData,
+): Promise<NotificationReceipt> {
+  if (!webhookUrl) {
+    return { channel: "slack", status: "skipped", detail: "SLACK_WEBHOOK_URL not set." };
+  }
+
+  try {
+    const payloads = renderSlackPayloads(data);
+    for (const payload of payloads) {
+      const response = await fetch(webhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => "");
+        return {
+          channel: "slack",
+          status: "failed",
+          detail: redactSecrets(`Slack HTTP ${response.status}: ${errBody.slice(0, 200)}`),
+        };
+      }
+    }
+
+    return {
+      channel: "slack",
+      status: "sent",
+      detail: `Delivered interactive Morning Summary & timeline (${payloads.length} message(s)) to Slack.`,
+    };
+  } catch (err: unknown) {
+    return {
+      channel: "slack",
+      status: "failed",
+      detail: redactSecrets(err instanceof Error ? err.message : String(err)),
+    };
+  }
 }
 
 /**
@@ -29,20 +75,34 @@ export async function sendDiscordNotification(
   }
 
   try {
-    const payload = buildDiscordWebhookPayload(data);
-    const response = await fetch(webhookUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const summaryPayloads = buildDiscordWebhookPayloads(data);
+    for (const payload of summaryPayloads) {
+      const response = await fetch(webhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
 
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => "");
-      return {
-        channel: "discord",
-        status: "failed",
-        detail: redactSecrets(`Discord HTTP ${response.status}: ${errBody.slice(0, 200)}`),
-      };
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => "");
+        return {
+          channel: "discord",
+          status: "failed",
+          detail: redactSecrets(`Discord HTTP ${response.status}: ${errBody.slice(0, 200)}`),
+        };
+      }
+    }
+
+    const timelinePayloads = buildDiscordTimelinePayloads(data);
+    for (const timelinePayload of timelinePayloads) {
+      const logRes = await fetch(webhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(timelinePayload),
+      });
+      if (!logRes.ok) {
+        break;
+      }
     }
 
     return { channel: "discord", status: "sent", detail: "Delivered Morning Report embed to Discord." };
@@ -206,6 +266,7 @@ export async function sendEmailNotification(
 export async function deliverMorningReport(
   config: Pick<
     NightWatchConfig,
+    | "slackWebhookUrl"
     | "discordWebhookUrl"
     | "telegramBotToken"
     | "telegramChatId"
@@ -221,6 +282,7 @@ export async function deliverMorningReport(
   data: MorningReportData,
 ): Promise<NotificationReceipt[]> {
   return Promise.all([
+    sendSlackNotification(config.slackWebhookUrl, data),
     sendDiscordNotification(config.discordWebhookUrl, data),
     sendTelegramNotification(config.telegramBotToken, config.telegramChatId, data),
     sendEmailNotification(config, data),

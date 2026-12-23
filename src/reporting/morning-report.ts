@@ -9,6 +9,7 @@ import type { MorningReportData, NightWatchTask, ShiftCheckpointState, SonarGate
 export function buildMorningReportData(
   state: Readonly<ShiftCheckpointState>,
   sonarGate: SonarGateStatus,
+  logs: readonly string[] = [],
 ): MorningReportData {
   const startedMs = Date.parse(state.startedAt);
   const endedMs = Date.parse(state.endedAt ?? new Date().toISOString());
@@ -33,7 +34,25 @@ export function buildMorningReportData(
     ),
     sonarGate,
     notes: state.notes,
+    logs,
   };
+}
+
+/**
+ * Summarizes in 1–2 plain lines what a task or PR actually changes.
+ */
+export function summarizeTaskForHumans(task: Pick<NightWatchTask, "title" | "description" | "fixSummary" | "lastError">): string {
+  const sourceText = task.fixSummary || task.description || task.title;
+  const cleaned = sourceText
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^#+\s*/gm, "")
+    .replace(/\*\*/g, "")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^GitHub Issue #\d+:\s*/i, "")
+    .replace(/Issue Details:\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return oneLine(cleaned, 180);
 }
 
 /**
@@ -134,9 +153,7 @@ export function renderMorningReportMarkdown(data: MorningReportData): string {
       const conflictNote = task.conflictResolved ? " | Merge conflict resolved cleanly" : "";
       lines.push(`- **[${task.severity.toUpperCase()}] ${task.title}** (\`${task.id}\`)`);
       lines.push(`  - What this was: ${describeSourcePlainly(task.source)} | Attempts: ${task.attempts} | Files: \`${files}\`${branchNote}${prNote}${conflictNote}`);
-      if (task.fixSummary) {
-        lines.push(`  - What changed: ${oneLine(task.fixSummary, 220)}`);
-      }
+      lines.push(`  - About this PR: ${summarizeTaskForHumans(task)}`);
     }
   }
   lines.push("");
@@ -147,7 +164,10 @@ export function renderMorningReportMarkdown(data: MorningReportData): string {
     lines.push("- Zero unhandled failures or stuck tasks escalated.");
   } else {
     for (const task of data.failedTasks) {
-      lines.push(`- **[${task.status.toUpperCase()}] ${task.title}** (\`${task.id}\`) after ${task.attempts} attempt(s)`);
+      const prNote = task.prUrl ? ` | Needs-Review PR: [#${task.prNumber ?? "open"}](${task.prUrl})` : "";
+      const branchNote = task.branchName ? ` | Branch: \`${task.branchName}\`` : "";
+      lines.push(`- **[${task.status.toUpperCase()}] ${task.title}** (\`${task.id}\`) after ${task.attempts} attempt(s)${branchNote}${prNote}`);
+      lines.push(`  - About this PR: ${summarizeTaskForHumans(task)}`);
       lines.push(`  - Why it matters: ${describeSourcePlainly(task.source)}`);
       if (task.lastError) {
         lines.push(`  - What went wrong: \`${oneLine(task.lastError, 260)}\``);
@@ -170,9 +190,20 @@ export function renderMorningReportMarkdown(data: MorningReportData): string {
   if (data.notes.length === 0) {
     lines.push("- Smooth run with no interruptions or anomalies recorded.");
   } else {
-    for (const note of data.notes.slice(-20)) {
+    for (const note of data.notes) {
       lines.push(`- ${note}`);
     }
+  }
+  lines.push("");
+
+  lines.push("## Cumulative Shift Logs (Start to Now)");
+  lines.push("");
+  if (!data.logs || data.logs.length === 0) {
+    lines.push("- No shift log entries recorded yet.");
+  } else {
+    lines.push("```text");
+    lines.push(...data.logs);
+    lines.push("```");
   }
   lines.push("");
 
@@ -213,21 +244,26 @@ export function renderMorningReportChatText(data: MorningReportData): string {
 
   if (data.completedTasks.length > 0) {
     lines.push("", "✅ Fixed overnight (ready for your review/merge):");
-    for (const task of data.completedTasks.slice(0, 6)) {
+    for (const task of data.completedTasks) {
       const prSuffix = task.prUrl ? ` → PR #${task.prNumber ?? ""}: ${task.prUrl}` : "";
       lines.push(`• ${task.title}${prSuffix}`);
-    }
-    if (data.completedTasks.length > 6) {
-      lines.push(`• ...and ${data.completedTasks.length - 6} more`);
+      lines.push(`  What this PR does: ${summarizeTaskForHumans(task)}`);
     }
   }
 
   if (data.failedTasks.length > 0) {
-    lines.push("", "❌ Honest confession (what went wrong):");
-    for (const task of data.failedTasks.slice(0, 5)) {
+    lines.push("", "❌ Honest confession (what went wrong / human review needed):");
+    for (const task of data.failedTasks) {
+      const prSuffix = task.prUrl ? ` → PR #${task.prNumber ?? ""}: ${task.prUrl}` : "";
       const reason = task.lastError ? oneLine(task.lastError, 110) : "Verification tests did not pass";
-      lines.push(`• ${task.title} — ${reason}`);
+      lines.push(`• ${task.title}${prSuffix}`);
+      lines.push(`  About this PR: ${summarizeTaskForHumans(task)} (Issue: ${reason})`);
     }
+  }
+
+  if (data.logs && data.logs.length > 0) {
+    lines.push("", `📜 Cumulative Shift Logs (${data.logs.length} entries from shift start):`);
+    lines.push(...data.logs);
   }
 
   lines.push("", `📁 Run ID: ${data.runId}`);
@@ -235,74 +271,317 @@ export function renderMorningReportChatText(data: MorningReportData): string {
 }
 
 /**
- * Builds a rich Discord Webhook embed payload suitable for both technical and non-technical readers.
+ * Renders cumulative summary + full shift logs split into Slack-safe text chunks.
  */
-export function buildDiscordWebhookPayload(data: MorningReportData): Record<string, unknown> {
+export function renderSlackReportChunks(data: MorningReportData): string[] {
+  return renderSlackPayloads(data).map((p) => p.text);
+}
+
+/**
+ * Converts raw technical shift logs into clean, chronological plain-English timeline entries.
+ */
+export function formatHumanTimeline(
+  logs: readonly string[],
+  tasks: readonly NightWatchTask[] = [],
+): string[] {
+  const titleById = new Map(
+    tasks.map((t) => [t.id, t.title.replace(/^\[Issue #\d+\]\s*/i, "").trim()]),
+  );
+  const timeline: string[] = [];
+
+  for (const rawLine of logs) {
+    const cleanRaw = redactSecrets(rawLine).trim();
+    if (!cleanRaw) {
+      continue;
+    }
+
+    const match = cleanRaw.match(
+      /^\[([^\]]+)\]\s+\[([A-Z]+)\]\s+\[cycle=(\d+)\]\s+\[([a-z]+)\](?:\s+task=([^\s]+))?\s+(.*)$/,
+    );
+    if (!match) {
+      timeline.push(`• ${cleanRaw}`);
+      continue;
+    }
+
+    const [, iso, , cycleStr, , taskId, rest] = match;
+    const timeLabel = formatHumanTime(iso);
+    const taskLabel = taskId ? formatTaskRef(taskId, titleById.get(taskId)) : undefined;
+    const message = humanizeLogEvent(rest, cycleStr, taskLabel);
+    if (message) {
+      timeline.push(`• **${timeLabel}** — ${message}`);
+    }
+  }
+
+  return timeline;
+}
+
+/**
+ * Renders Slack Block Kit payloads (clean cards + clickable PR links + plain-English timeline).
+ */
+export function renderSlackPayloads(
+  data: MorningReportData,
+): Array<{ text: string; blocks?: Array<Record<string, unknown>> }> {
   const plain = buildPlainEnglishSummary(data);
   const project = path.basename(data.targetDir);
+  const allTasks = [...data.completedTasks, ...data.failedTasks, ...data.pendingTasks];
+  const timeline = formatHumanTimeline(data.logs ?? [], allTasks);
 
-  // Emerald for clean wins, crimson for failures, amber for partial/pending
-  const color =
-    data.failedTasks.length > 0
-      ? 0xb23228
-      : data.completedTasks.length > 0
-        ? 0x246a49
-        : 0x9c6514;
+  const summaryFallback = [
+    `*☀️ NightWatch Morning Summary — ${project}*`,
+    `*${plain.headline}*`,
+    plain.story,
+    ...(data.completedTasks.length > 0
+      ? data.completedTasks.map(
+          (t) => `• ${t.title}${t.prUrl ? ` (<${t.prUrl}|PR #${t.prNumber ?? "open"}>)` : ""} — ${summarizeTaskForHumans(t)}`,
+        )
+      : []),
+    ...(data.failedTasks.length > 0
+      ? data.failedTasks.map(
+          (t) => `• ${t.title}${t.prUrl ? ` (<${t.prUrl}|Review PR #${t.prNumber ?? "open"}>)` : ""} — ${summarizeTaskForHumans(t)}`,
+        )
+      : []),
+    ...timeline,
+  ].join("\n");
 
-  const fixedPreview =
-    data.completedTasks.length > 0
-      ? data.completedTasks
-          .slice(0, 5)
-          .map((t) => (t.prUrl ? `• **${t.title}** — [PR #${t.prNumber ?? ""}](${t.prUrl})` : `• **${t.title}**`))
-          .join("\n")
-      : "None completed in this run.";
+  const blocks: Array<Record<string, unknown>> = [
+    {
+      type: "header",
+      text: { type: "plain_text", text: `☀️ NightWatch Morning Summary — ${project}`, emoji: true },
+    },
+    {
+      type: "section",
+      text: { type: "mrkdwn", text: `*${plain.headline}*\n${plain.story}` },
+    },
+    {
+      type: "section",
+      fields: [
+        { type: "mrkdwn", text: `*⏱ Time Worked*\n${formatDuration(data.durationMinutes)} (${data.cyclesCompleted} rounds)` },
+        { type: "mrkdwn", text: `*✅ Ready to Merge*\n${data.completedTasks.length} PR(s)` },
+        { type: "mrkdwn", text: `*⚠️ Needs Review*\n${data.failedTasks.length} item(s)` },
+        { type: "mrkdwn", text: `*⏳ Waiting in Queue*\n${data.pendingTasks.length} item(s)` },
+      ],
+    },
+    { type: "divider" },
+  ];
 
-  const failedPreview =
-    data.failedTasks.length > 0
-      ? data.failedTasks
-          .slice(0, 4)
-          .map((t) => `• **${t.title}** — ${oneLine(t.lastError ?? "Tests failed; reverted safely.", 110)}`)
-          .join("\n")
-      : "None — nothing escalated.";
+  if (data.completedTasks.length > 0) {
+    blocks.push({
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*✅ Fixed & Ready for Your Approval*\n${data.completedTasks
+          .map((t) => {
+            const link = t.prUrl ? `<${t.prUrl}|Open PR #${t.prNumber ?? "open"} ↗>` : "_Fixed locally_";
+            return `• *${t.title}* — ${link}\n   ${summarizeTaskForHumans(t)}`;
+          })
+          .join("\n")}`.slice(0, 2900),
+      },
+    });
+  }
 
-  return {
+  if (data.failedTasks.length > 0) {
+    blocks.push({
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*⚠️ Needs Human Review (Main Kept Safe)*\n${data.failedTasks
+          .map((t) => {
+            const link = t.prUrl ? `<${t.prUrl}|Review PR #${t.prNumber ?? "open"} ↗>` : "_Flagged for review_";
+            return `• *${t.title}* — ${link}\n   ${summarizeTaskForHumans(t)}`;
+          })
+          .join("\n")}`.slice(0, 2900),
+      },
+    });
+  }
+
+  const payloads: Array<{ text: string; blocks?: Array<Record<string, unknown>> }> = [];
+
+  if (timeline.length === 0) {
+    blocks.push({
+      type: "context",
+      elements: [{ type: "mrkdwn", text: `NightWatch • Run ${data.runId} • Human approval required before merge` }],
+    });
+    payloads.push({ text: redactSecrets(summaryFallback), blocks });
+    return payloads;
+  }
+
+  // First payload carries summary + first chunk of readable timeline
+  const timelineChunks = groupLinesByLength(timeline.map((l) => l.replaceAll("**", "*")), 2600);
+  blocks.push({
+    type: "section",
+    text: {
+      type: "mrkdwn",
+      text: `*📜 What Happened (Cumulative Timeline)*\n${timelineChunks[0]}`,
+    },
+  });
+  blocks.push({
+    type: "context",
+    elements: [{ type: "mrkdwn", text: `NightWatch • Run ${data.runId} • ${timeline.length} cumulative updates` }],
+  });
+  payloads.push({ text: redactSecrets(summaryFallback), blocks });
+
+  for (let i = 1; i < timelineChunks.length; i += 1) {
+    const chunkText = `*📜 Activity Timeline (continued ${i + 1}/${timelineChunks.length})*\n${timelineChunks[i]}`;
+    payloads.push({
+      text: redactSecrets(chunkText),
+      blocks: [{ type: "section", text: { type: "mrkdwn", text: redactSecrets(chunkText) } }],
+    });
+  }
+
+  return payloads;
+}
+
+/**
+ * Builds clean, human-readable Discord embeds for the cumulative overnight timeline.
+ */
+export function buildDiscordTimelinePayloads(data: MorningReportData): Array<Record<string, unknown>> {
+  const allTasks = [...data.completedTasks, ...data.failedTasks, ...data.pendingTasks];
+  const timeline = formatHumanTimeline(data.logs ?? [], allTasks);
+  if (timeline.length === 0) {
+    return [];
+  }
+
+  const chunks = groupLinesByLength(timeline, 3500);
+  return chunks.map((chunk, idx) => ({
     username: "NightWatch Morning Reporter",
     embeds: [
       {
-        title: `☀️ Morning Report: ${project}`,
-        description: redactSecrets(`**${plain.headline}**\n\n${plain.story}`),
-        color,
-        fields: [
-          {
-            name: "Shift Summary",
-            value: [
-              `⏱ **Duration:** ${formatDuration(data.durationMinutes)} (${data.cyclesCompleted} cycles)`,
-              `✅ **Fixed:** ${data.completedTasks.length}`,
-              `⚠️ **Needs You:** ${data.failedTasks.length}`,
-              `⏳ **Queued:** ${data.pendingTasks.length}`,
-              `🛡️ **Crash Recoveries:** ${data.recoveryCount}`,
-              `📊 **Quality Gate:** ${data.sonarGate.status}`,
-            ].join("\n"),
-            inline: false,
-          },
-          {
-            name: "✅ Wins Overnight",
-            value: redactSecrets(fixedPreview.slice(0, 1000)),
-            inline: false,
-          },
-          {
-            name: "❌ Honest Confession (What Went Wrong)",
-            value: redactSecrets(failedPreview.slice(0, 1000)),
-            inline: false,
-          },
-        ],
+        title:
+          chunks.length > 1
+            ? `📜 Overnight Activity Timeline (${idx + 1}/${chunks.length})`
+            : "📜 What Happened Overnight (Activity Timeline)",
+        description: redactSecrets(chunk),
+        color: 0xff8b3e,
         footer: {
-          text: `NightWatch • Run ${data.runId}`,
+          text: `NightWatch • ${timeline.length} cumulative update(s) from shift start`,
         },
         timestamp: data.generatedAt,
       },
     ],
-  };
+  }));
+}
+
+/**
+ * Builds a rich Discord Webhook embed payload suitable for both technical and non-technical readers.
+ */
+export function buildDiscordWebhookPayload(data: MorningReportData): Record<string, unknown> {
+  return buildDiscordWebhookPayloads(data)[0]!;
+}
+
+/**
+ * Splits rich Discord Morning Report embeds cleanly so no single Discord webhook message
+ * exceeds Discord's 6,000-character embed limit even with 25+ Pull Requests.
+ */
+export function buildDiscordWebhookPayloads(data: MorningReportData): Array<Record<string, unknown>> {
+  const plain = buildPlainEnglishSummary(data);
+  const project = path.basename(data.targetDir);
+
+  const color =
+    data.failedTasks.length > 0
+      ? 0xd96b27
+      : data.completedTasks.length > 0
+        ? 0x246a49
+        : 0xff8b3e;
+
+  const fixedEntries = data.completedTasks.map((t) => {
+    const linkPart = t.prUrl ? `🔗 **[Open PR #${t.prNumber ?? ""} ↗](${t.prUrl})**` : "Saved locally";
+    return `**${t.title}** — ${linkPart}\n↳ ${summarizeTaskForHumans(t)}`;
+  });
+
+  const failedEntries = data.failedTasks.map((t) => {
+    const linkPart = t.prUrl ? `🔗 **[Review PR #${t.prNumber ?? ""} ↗](${t.prUrl})**` : "Main untouched";
+    const why = oneLine(t.lastError ?? "Automated checks did not pass cleanly.", 90);
+    return `**${t.title}** — ${linkPart}\n↳ ${summarizeTaskForHumans(t)} *(Needs review: ${why})*`;
+  });
+
+  const summaryFields: Array<{ name: string; value: string; inline: boolean }> = [
+    { name: "⏱ Time Worked", value: `${formatDuration(data.durationMinutes)} (${data.cyclesCompleted} rounds)`, inline: true },
+    { name: "✅ Ready to Merge", value: `${data.completedTasks.length} Pull Request(s)`, inline: true },
+    { name: "⚠️ Needs Review", value: `${data.failedTasks.length} item(s)`, inline: true },
+    { name: "⏳ Still Queued", value: `${data.pendingTasks.length} item(s)`, inline: true },
+    { name: "🛡️ Recoveries", value: `${data.recoveryCount}`, inline: true },
+    { name: "📊 Quality Gate", value: `${data.sonarGate.status}`, inline: true },
+  ];
+
+  const detailFields: Array<{ name: string; value: string; inline: boolean }> = [
+    ...buildDiscordFields("✅ Wins Overnight (Click to Review & Merge)", fixedEntries, "None completed in this round yet."),
+    ...buildDiscordFields(
+      "⚠️ Needs Human Review (PRs Opened Safely)",
+      failedEntries,
+      "None — nothing needs review right now.",
+    ),
+  ];
+
+  const primaryTitle = `☀️ NightWatch Morning Report: ${project}`;
+  const primaryDescription = redactSecrets(`**${plain.headline}**\n\n${plain.story}`);
+  const footerText = `NightWatch • Only you can merge PRs • Run ${data.runId}`;
+
+  const batches: Array<Array<{ name: string; value: string; inline: boolean }>> = [summaryFields];
+  let currentChars = primaryTitle.length + primaryDescription.length + footerText.length + fieldBatchSize(summaryFields);
+
+  for (const field of detailFields) {
+    const cost = field.name.length + field.value.length;
+    const currentBatch = batches[batches.length - 1]!;
+    if (currentBatch.length >= 20 || currentChars + cost > 4800) {
+      batches.push([field]);
+      currentChars = primaryTitle.length + footerText.length + cost;
+    } else {
+      currentBatch.push(field);
+      currentChars += cost;
+    }
+  }
+
+  return batches.map((fields, idx) => ({
+    username: "NightWatch Morning Reporter",
+    embeds: [
+      {
+        title: idx === 0 ? primaryTitle : `${primaryTitle} (Part ${idx + 1}/${batches.length})`,
+        description: idx === 0 ? primaryDescription : "Continued list of Pull Requests opened overnight:",
+        color,
+        fields,
+        footer: { text: footerText },
+        timestamp: data.generatedAt,
+      },
+    ],
+  }));
+}
+
+function fieldBatchSize(fields: ReadonlyArray<{ name: string; value: string }>): number {
+  return fields.reduce((sum, f) => sum + f.name.length + f.value.length, 0);
+}
+
+function buildDiscordFields(
+  baseTitle: string,
+  entries: readonly string[],
+  emptyText: string,
+): Array<{ name: string; value: string; inline: boolean }> {
+  if (entries.length === 0) {
+    return [{ name: baseTitle, value: emptyText, inline: false }];
+  }
+
+  const chunks: string[] = [];
+  let current = "";
+  for (const item of entries) {
+    const clean = redactSecrets(item);
+    const sep = current ? "\n\n" : "";
+    if (current.length + sep.length + clean.length > 980) {
+      if (current) {
+        chunks.push(current);
+      }
+      current = clean.slice(0, 980);
+    } else {
+      current += `${sep}${clean}`;
+    }
+  }
+  if (current) {
+    chunks.push(current);
+  }
+
+  return chunks.map((value, idx) => ({
+    name: chunks.length > 1 ? `${baseTitle} (${idx + 1}/${chunks.length})` : baseTitle,
+    value,
+    inline: false,
+  }));
 }
 
 /**
@@ -317,8 +596,11 @@ export function renderMorningReportEmailHtml(data: MorningReportData): string {
     const border = isFailure ? "#e8c5c0" : "#c5dfd0";
     const tagColor = isFailure ? "#b23228" : "#246a49";
     const detail = isFailure
-      ? oneLine(task.lastError ?? "Could not pass verification checks; code was left untouched.", 200)
-      : oneLine(task.fixSummary ?? `Verified cleanly (${task.filesChanged.join(", ") || "no file diff"}).`, 200);
+      ? `${summarizeTaskForHumans(task)} (Issue: ${oneLine(task.lastError ?? "Could not pass verification checks cleanly.", 140)})`
+      : summarizeTaskForHumans(task);
+    const prBadge = task.prUrl
+      ? `<div style="margin-top:6px;"><a href="${escapeHtml(task.prUrl)}" style="color:#a64b2a;font-weight:700;text-decoration:underline;">Open PR #${task.prNumber ?? ""} ↗</a></div>`
+      : "";
 
     return `<div style="background:${bg};border:1px solid ${border};border-radius:10px;padding:12px 14px;margin-bottom:10px;">
       <div style="font-weight:700;color:#221d17;font-size:14px;">
@@ -327,6 +609,7 @@ export function renderMorningReportEmailHtml(data: MorningReportData): string {
       </div>
       <div style="color:#574e42;font-size:12px;margin-top:4px;">${escapeHtml(describeSourcePlainly(task.source))} • Attempts: ${task.attempts}/${task.maxAttempts}</div>
       <div style="color:#3b342b;font-size:12px;margin-top:6px;">${escapeHtml(detail)}</div>
+      ${prBadge}
     </div>`;
   };
 
@@ -369,6 +652,13 @@ export function renderMorningReportEmailHtml(data: MorningReportData): string {
     <h2 style="font-family:Georgia,serif;font-size:17px;margin:20px 0 10px;color:#221d17;">Honest Confession (What Went Wrong)</h2>
     ${failedHtml}
 
+    ${
+      data.logs && data.logs.length > 0
+        ? `<h2 style="font-family:Georgia,serif;font-size:17px;margin:20px 0 10px;color:#221d17;">Cumulative Shift Logs (${data.logs.length} entries from start)</h2>
+    <pre style="background:#171210;color:#FDFAF6;padding:12px 14px;border-radius:10px;font-size:11px;line-height:1.5;overflow-x:auto;white-space:pre-wrap;">${escapeHtml(data.logs.join("\n"))}</pre>`
+        : ""
+    }
+
     <hr style="border:none;border-top:1px solid #e3dac8;margin:22px 0 14px;"/>
     <div style="font-size:11px;color:#847867;">Run ID: ${escapeHtml(data.runId)} • Generated at ${escapeHtml(data.generatedAt)}</div>
   </div>
@@ -393,6 +683,123 @@ export function writeMorningReport(
   fs.writeFileSync(reportPath, markdown, "utf8");
   fs.writeFileSync(latestPath, markdown, "utf8");
   return { reportPath, latestPath };
+}
+
+function formatHumanTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso.slice(11, 16) || "Now";
+  }
+  return date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+}
+
+function formatTaskRef(taskId: string, cleanTitle?: string): string {
+  if (taskId.startsWith("gh-issue:")) {
+    const num = taskId.split(":")[1];
+    return cleanTitle ? `**Issue #${num}** (*${oneLine(cleanTitle, 70)}*)` : `**Issue #${num}**`;
+  }
+  return cleanTitle ? `*${oneLine(cleanTitle, 70)}*` : `\`${taskId}\``;
+}
+
+function humanizeLogEvent(rawEvent: string, cycleStr: string, taskLabel?: string): string | undefined {
+  const textWithoutJson = rawEvent.replace(/\s*\{.*\}\s*$/, "").trim();
+  const targetRef = taskLabel ?? "next issue";
+  const suffix = taskLabel ? ` on ${taskLabel}` : "";
+
+  if (textWithoutJson.startsWith("Started new NightWatch shift")) {
+    return "🚀 Started the overnight shift.";
+  }
+  if (textWithoutJson.startsWith("Recovered interrupted shift")) {
+    return "🔄 Resumed seamlessly after an interruption without redoing finished work.";
+  }
+  if (
+    textWithoutJson.startsWith("Using existing git workspace") ||
+    textWithoutJson.startsWith("Scanning target workspace") ||
+    textWithoutJson.startsWith("Omega workflow cycle completed") ||
+    textWithoutJson.startsWith("Morning Report generated")
+  ) {
+    return undefined;
+  }
+  if (textWithoutJson.startsWith("Cloned ")) {
+    return "📂 Connected and synced the GitHub repository.";
+  }
+  if (textWithoutJson.startsWith("Workspace scan finished")) {
+    const totalMatch = rawEvent.match(/"discoveredTotal"\s*:\s*(\d+)/);
+    const newlyMatch = rawEvent.match(/"newlyQueued"\s*:\s*(\d+)/);
+    const newly = newlyMatch ? Number(newlyMatch[1]) : 0;
+    const total = totalMatch ? Number(totalMatch[1]) : undefined;
+    if (Number(cycleStr) > 1 && newly === 0) {
+      return undefined;
+    }
+    return total !== undefined
+      ? `🔍 Checked project backlog — tracking **${total} item(s)**.`
+      : "🔍 Checked project backlog for open issues.";
+  }
+  if (textWithoutJson.startsWith("Dispatching Omega team workflow")) {
+    return `🤖 Round ${cycleStr}: started working on ${targetRef}.`;
+  }
+  if (textWithoutJson.startsWith("Invoking Tirion headless fixer")) {
+    return `🛠️ Writing a fix${suffix}...`;
+  }
+  if (textWithoutJson.startsWith("Running verification suite")) {
+    return `🧪 Running tests and safety checks${suffix}...`;
+  }
+  if (textWithoutJson.startsWith("Task verified and completed")) {
+    return `✅ Fixed, tested, and opened a Pull Request${suffix} for your approval.`;
+  }
+  if (textWithoutJson.includes("opened PR #") && textWithoutJson.includes("human review")) {
+    return `⚠️ Automated checks did not pass${suffix} — kept \`main\` safe and opened a **Needs Human Review** PR.`;
+  }
+  if (textWithoutJson.startsWith("Verification failed")) {
+    return `⚠️ Checks failed${suffix} — kept your code safe and moved cleanly to the next step.`;
+  }
+  if (textWithoutJson.startsWith("Tirion fix attempt did not succeed")) {
+    return `⚠️ Fix attempt hit a snag${suffix} — saved progress safely.`;
+  }
+  if (textWithoutJson.startsWith("Cycle ") && textWithoutJson.includes("finished with status=")) {
+    if (textWithoutJson.endsWith("status=completed")) {
+      return `✅ Finished & opened PR for ${targetRef}.`;
+    }
+    if (textWithoutJson.endsWith("status=needs_human")) {
+      return `⚠️ Opened **Needs Human Review** PR for ${targetRef} (main kept safe).`;
+    }
+    if (textWithoutJson.endsWith("status=pending") || textWithoutJson.endsWith("status=retry_queued")) {
+      return `🔁 Saved state — retrying ${targetRef} on the next round.`;
+    }
+    return undefined;
+  }
+  if (textWithoutJson.startsWith("Reached maxCycles") || textWithoutJson.startsWith("Reached ")) {
+    return "🏁 Completed planned rounds cleanly.";
+  }
+  if (textWithoutJson.startsWith("Received SIG")) {
+    return "⏹️ Stopped cleanly at your request.";
+  }
+  if (textWithoutJson.startsWith("Notification [")) {
+    return "📣 Sent status digest.";
+  }
+
+  return `${oneLine(textWithoutJson, 160)}`;
+}
+
+function groupLinesByLength(lines: readonly string[], maxChars: number): string[] {
+  const chunks: string[] = [];
+  let current = "";
+  for (const line of lines) {
+    const clean = redactSecrets(line);
+    const sep = current ? "\n" : "";
+    if (current.length + sep.length + clean.length > maxChars) {
+      if (current) {
+        chunks.push(current);
+      }
+      current = clean.slice(0, maxChars);
+    } else {
+      current += `${sep}${clean}`;
+    }
+  }
+  if (current) {
+    chunks.push(current);
+  }
+  return chunks;
 }
 
 function describeSourcePlainly(source: TaskSource): string {

@@ -37,3 +37,43 @@ export class ShiftLogger {
     }
   }
 }
+
+/**
+ * Reads the complete cumulative log lines for a shift (from shift start up to now)
+ * without truncating or clearing previously logged entries.
+ */
+export function readCumulativeRunLogs(runsDir: string, runId?: string): string[] {
+  if (!fs.existsSync(runsDir)) {
+    return [];
+  }
+
+  let logPath: string | undefined;
+  if (runId) {
+    const exact = path.join(runsDir, `night-shift-${runId}.log`);
+    if (fs.existsSync(exact)) {
+      logPath = exact;
+    }
+  }
+
+  if (!logPath) {
+    const latest = fs
+      .readdirSync(runsDir)
+      .filter((name) => name.startsWith("night-shift-") && name.endsWith(".log"))
+      .map((name) => {
+        const fullPath = path.join(runsDir, name);
+        return { fullPath, mtimeMs: fs.statSync(fullPath).mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)[0];
+    logPath = latest?.fullPath;
+  }
+
+  if (!logPath || !fs.existsSync(logPath)) {
+    return [];
+  }
+
+  return fs
+    .readFileSync(logPath, "utf8")
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => redactSecrets(line));
+}
