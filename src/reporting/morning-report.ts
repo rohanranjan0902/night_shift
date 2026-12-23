@@ -296,7 +296,7 @@ export function formatHumanTimeline(
     }
 
     const match = cleanRaw.match(
-      /^\[([^\]]+)\]\s+\[([A-Z]+)\]\s+\[cycle=(\d+)\]\s+\[([a-z]+)\](?:\s+task=([^\s]+))?\s+(.*)$/,
+      /^\[([^\]]+)\] \[([A-Z]+)\] \[cycle=(\d+)\] \[([a-z]+)\](?: task=(\S+))? (.*)$/,
     );
     if (!match) {
       timeline.push(`• ${cleanRaw}`);
@@ -702,7 +702,12 @@ function formatTaskRef(taskId: string, cleanTitle?: string): string {
 }
 
 function humanizeLogEvent(rawEvent: string, cycleStr: string, taskLabel?: string): string | undefined {
-  const textWithoutJson = rawEvent.replace(/\s*\{.*\}\s*$/, "").trim();
+  const braceIdx = rawEvent.indexOf(" {");
+  const textWithoutJson = (
+    braceIdx !== -1 && rawEvent.trimEnd().endsWith("}")
+      ? rawEvent.slice(0, braceIdx)
+      : rawEvent
+  ).trim();
   const targetRef = taskLabel ?? "next issue";
   const suffix = taskLabel ? ` on ${taskLabel}` : "";
 

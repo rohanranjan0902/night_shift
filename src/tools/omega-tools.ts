@@ -221,7 +221,9 @@ export function createNightWatchTools(config: NightWatchConfig, checkpoint: Chec
       const task = checkpoint.getState().tasks.find((t) => t.id === id);
       const liveChangedFiles = await getChangedFiles(config.targetDir, config.githubBaseBranch);
       const taskMentionedPaths = task
-        ? `${task.title}\n${task.description}`.match(/[\w./-]+\.(?:ts|tsx|js|mjs|cjs)/g) ?? []
+        ? `${task.title}\n${task.description}`
+            .split(/[\s'"`(),:;]+/)
+            .filter((token) => /\.(?:ts|tsx|js|mjs|cjs)$/.test(token))
         : [];
       const matchedTest = task
         ? findMatchingTestFile(config.targetDir, [

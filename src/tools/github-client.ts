@@ -286,7 +286,7 @@ export function buildPullRequestContent(
     "",
     needsHumanReview ? "## Why Human Review Is Needed" : "",
     needsHumanReview ? task.lastError ?? verificationSummary : "",
-    needsHumanReview ? "" : "",
+    "",
     needsHumanReview ? "## What Was Attempted" : "## What Changed",
     task.fixSummary
       ? task.fixSummary.slice(0, 800)

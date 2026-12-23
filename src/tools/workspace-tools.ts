@@ -293,7 +293,7 @@ function walkTestFiles(dir: string): string[] {
       results.push(full);
     }
   }
-  return results.sort();
+  return results.sort((a, b) => a.localeCompare(b));
 }
 
 function walkTypeScriptFiles(dir: string): string[] {
